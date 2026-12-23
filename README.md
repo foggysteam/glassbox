@@ -74,24 +74,70 @@ that it was made on.
   network and no disk. It runs Linux as built for small chips, not Debian or Ubuntu. One official test, `pmpaddr`, is
   left out, as it is about memory protection.
 
-## Try it
+## Run it
 
-It needs x86-64 Linux or WSL, `gcc-riscv64-unknown-elf`, and Rattle built in a folder next to this one. For another
-place, put `common --override_module=rattle=/path/to/rattle/rattle` in `proven/user.bazelrc`.
+Nothing has to be compiled. The download has Linux, Doom and the two programs that run them:
+[glassbox.tar.gz](https://github.com/foggysteam/glassbox/releases/latest/download/glassbox.tar.gz), 14 MB. It needs an x86-64
+processor from about 2013 or later, or a Mac.
+
+Afterwards, Linux is at http://localhost:8070 and Doom at http://localhost:8060. Ctrl+C in the terminal stops them.
+
+### Linux
+
+```sh
+curl -LO https://github.com/foggysteam/glassbox/releases/latest/download/glassbox.tar.gz
+tar -xf glassbox.tar.gz && cd glassbox
+./terminal linux linux.dtb        # Linux
+./arcade doom freedoom1.wad       # Doom
+```
+
+### Windows 10 and 11
+
+It runs in WSL. If you don't have that, run `wsl --install` once and restart. Then, in PowerShell:
+
+```powershell
+curl.exe -LO https://github.com/foggysteam/glassbox/releases/latest/download/glassbox.tar.gz
+tar -xf glassbox.tar.gz; cd glassbox
+wsl ./terminal linux linux.dtb        # Linux
+wsl ./arcade doom freedoom1.wad       # Doom
+```
+
+### macOS
+
+Rattle makes programs for x86-64 Linux only, so on a Mac they run in [Docker Desktop](https://www.docker.com/products/docker-desktop/).
+This hasn't been tried on a real Mac yet, only the same commands on a PC. On Apple silicon, expect it to be slower.
+
+```sh
+curl -LO https://github.com/foggysteam/glassbox/releases/latest/download/glassbox.tar.gz
+tar -xf glassbox.tar.gz && cd glassbox
+
+# Linux
+docker run --rm -it --init --platform linux/amd64 -v "$PWD:/glassbox" -w /glassbox \
+  -p 127.0.0.1:8070:8070 alpine ./terminal linux linux.dtb 0.0.0.0:8070
+
+# Doom
+docker run --rm -it --init --platform linux/amd64 -v "$PWD:/glassbox" -w /glassbox \
+  -p 127.0.0.1:8060:8060 alpine ./arcade doom freedoom1.wad 0.0.0.0:8060
+```
+
+## Check the proofs yourself
+
+This needs x86-64 Linux or WSL, `gcc-riscv64-unknown-elf`, and
+[Rattle built from source](https://github.com/anthropics/rattle/blob/main/rattle/README.md#building-from-source) in a folder next to
+this one. Building Rattle takes hours and about 32 GB of memory. For another place, put
+`common --override_module=rattle=/path/to/rattle/rattle` in `proven/user.bazelrc`.
+
+```sh
+cd proven
+bazel build //...       # checks every proof
+```
+
+To also build what runs inside the emulator, from the top folder:
 
 ```sh
 guest/build.sh          # the test programs
 guest/doom/build.sh     # Doom, downloads 24 MB
 guest/linux/build.sh    # Linux and its compiler, takes about an hour and 10 GB
-
-cd proven
-bazel build //...       # checks every proof
-
-# Linux, at http://localhost:8070
-bazel run //terminal -- "$PWD/../build/guest/linux" "$PWD/../build/guest/linux.dtb"
-
-# Doom, at http://localhost:8060
-bazel run //arcade -- "$PWD/../build/guest/doom" "$PWD/../build/guest/freedoom1.wad"
 ```
 
 ## Where things are
@@ -107,9 +153,12 @@ bazel run //arcade -- "$PWD/../build/guest/doom" "$PWD/../build/guest/freedoom1.
 | `linux`, `glassbox`, `runner` | The same on the command line, and what games ask of their host |
 | `official`, `lockstep`, `tools` | Tests |
 
-## Thanks
+## License
 
-To [Linux](https://kernel.org), [Buildroot](https://buildroot.org), [BusyBox](https://busybox.net),
+[Apache 2.0](LICENSE), except for the machine code made from Doom in `proven/blocks`, which is under the GPL like Doom
+itself. [NOTICE](NOTICE) has the details.
+
+Thanks to [Linux](https://kernel.org), [Buildroot](https://buildroot.org), [BusyBox](https://busybox.net),
 [doomgeneric](https://github.com/ozkl/doomgeneric), [Freedoom](https://freedoom.github.io) and
-[riscv-tests](https://github.com/riscv-software-src/riscv-tests). None of them is in this repository. The scripts in
-`guest/` download them.
+[riscv-tests](https://github.com/riscv-software-src/riscv-tests). The scripts in `guest/` download them, and each release has
+the sources of those that are in its download.

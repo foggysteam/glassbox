@@ -30,7 +30,7 @@ fn main() -> u8 {
     let mut arguments = std::env::args();
     let _path = arguments.next();
     let Some(path) = arguments.next() else {
-        eprintln!("usage: arcade PROGRAM [DATA]");
+        eprintln!("usage: arcade PROGRAM [DATA [ADDRESS]]");
         return 2;
     };
     let Ok(file) = std::fs::read(path.as_str()) else {
@@ -51,8 +51,10 @@ fn main() -> u8 {
         eprintln!("{path}: not a RISC-V program that fits in RAM with its data");
         return 2;
     };
-    let Ok(listener) = TcpListener::bind(ADDRESS) else {
-        eprintln!("{ADDRESS} is in use");
+    let address = arguments.next();
+    let address = address.as_ref().map_or(ADDRESS, |it| it.as_str());
+    let Ok(listener) = TcpListener::bind(address) else {
+        eprintln!("{address} is in use, or is no address of this computer");
         return 1;
     };
     eprintln!("Play at http://localhost:8060");

@@ -1,0 +1,14 @@
+Glassbox
+Copyright 2026 foggysteam
+
+Licensed under the Apache License, Version 2.0, in the file LICENSE, except for these parts:
+
+- proven/blocks has words of machine code from Doom, compiled from doomgeneric, and their translation.
+  Doom is copyright 1993-1996 Id Software, Inc. and 2005-2014 Simon Howard, and is under the GNU General
+  Public License, version 2 or later. So is that folder, and a program that is built with it, such as
+  `arcade`, is under the GNU General Public License, version 3, as a whole.
+- docs/doom.gif shows pictures from Freedoom, copyright 2001-2024 contributors to the Freedoom project,
+  under the BSD license in https://github.com/freedoom/freedoom/blob/master/COPYING.adoc
+
+Programs contain parts of Rattle's standard library, copyright 2026 Anthropic PBC, under the Apache License,
+Version 2.0.

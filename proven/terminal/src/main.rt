@@ -1,8 +1,8 @@
-//! `terminal KERNEL TREE` runs Linux, with its terminal in the browser at http://localhost:8070.
+//! `terminal KERNEL TREE [ADDRESS]` runs Linux, with its terminal in the browser at http://localhost:8070.
 //!
 //! The computer runs here. The page sends what is typed and how much time went by, and gets the new
 //! text of the terminal. It can also ask for any earlier moment, and go on from there.
-//! Only programs on this computer can connect.
+//! Only programs on this computer can connect, unless ADDRESS says otherwise, such as 0.0.0.0:8070.
 
 #![targets("x86_64-linux")]
 
@@ -29,7 +29,7 @@ fn main() -> u8 {
     let mut arguments = std::env::args();
     let _path = arguments.next();
     let (Some(kernel), Some(tree)) = (arguments.next(), arguments.next()) else {
-        eprintln!("usage: terminal KERNEL TREE");
+        eprintln!("usage: terminal KERNEL TREE [ADDRESS]");
         return 2;
     };
     let (Ok(kernel), Ok(tree)) = (std::fs::read(kernel.as_str()), std::fs::read(tree.as_str())) else {
@@ -41,8 +41,10 @@ fn main() -> u8 {
         return 2;
     };
     let mut tape = Tape::new(computer);
-    let Ok(listener) = TcpListener::bind(ADDRESS) else {
-        eprintln!("{ADDRESS} is in use");
+    let address = arguments.next();
+    let address = address.as_ref().map_or(ADDRESS, |it| it.as_str());
+    let Ok(listener) = TcpListener::bind(address) else {
+        eprintln!("{address} is in use, or is no address of this computer");
         return 1;
     };
     eprintln!("Linux is at http://localhost:8070");
