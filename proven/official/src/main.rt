@@ -1,8 +1,10 @@
 //! `official FOLDER` runs the official RISC-V tests, which `guest/build.sh` puts in
-//! `build/guest/official`, on each machine and on both at once.
+//! `build/guest/official`, on each machine and on both at once. Then it runs them on the whole
+//! computer, with their own startup code, and with the tests of what only the computer has.
 
 #![targets("x86_64-linux")]
 
+use computer::boot;
 use runner::elf;
 use runner::host::{Computer, Engine, Event};
 
@@ -16,6 +18,20 @@ const RV32UI: [&str; 43] = [
     "srai", "srl", "srli", "sub", "xor", "xori",
 ];
 const RV32UM: [&str; 8] = ["div", "divu", "mul", "mulh", "mulhsu", "mulhu", "rem", "remu"];
+
+const RV32UA: [&str; 10] = [
+    "amoadd_w", "amoand_w", "amomax_w", "amomaxu_w", "amomin_w", "amominu_w", "amoor_w", "amoswap_w",
+    "amoxor_w", "lrsc",
+];
+// Without `pmpaddr`, which is about memory protection: the computer has none.
+const RV32MI: [&str; 15] = [
+    "breakpoint", "csr", "illegal", "instret_overflow", "lh-misaligned", "lw-misaligned", "ma_addr",
+    "ma_fetch", "mcsr", "sbreak", "scall", "sh-misaligned", "shamt", "sw-misaligned",
+    "zicntr",
+];
+
+/// Where a test on the computer writes how it went: 1 if it passed
+const RESULT: usize = 0x4_0000;
 
 #[unconfined]
 fn main() -> u8 {
@@ -34,6 +50,16 @@ fn main() -> u8 {
         failures += check(&format!("{folder}/rv32um/{name}"));
     }
     println!("{failures} of 153 runs failed");
+    let mut on_computer: u32 = 0;
+    for (suite, names) in
+        [("rv32ui", &RV32UI[..]), ("rv32um", &RV32UM[..]), ("rv32ua", &RV32UA[..]), ("rv32mi", &RV32MI[..])]
+    {
+        for name in names {
+            on_computer += check_computer(&format!("{folder}/computer/{suite}/{name}"));
+        }
+    }
+    println!("{on_computer} of 76 runs on the whole computer failed");
+    failures += on_computer;
     if failures == 0 { 0 } else { 1 }
 }
 
@@ -70,4 +96,21 @@ fn check(path: &str) -> u32 {
         }
     }
     failures
+}
+
+/// Runs one test on the whole computer.
+#[unconfined]
+fn check_computer(path: &str) -> u32 {
+    let Ok(file) = std::fs::read(path) else {
+        println!("{path}: it can't be read. Run guest/build.sh first.");
+        return 1;
+    };
+    let Some(mut computer) = boot(&file, &[], RAM_SIZE) else { return 1 };
+    computer.run(LIMIT);
+    let result = computer.machine.ram[RESULT];
+    if result == 1 {
+        return 0;
+    }
+    println!("{path}: case {} failed, near {:#x}", result / 2, computer.machine.pc);
+    1
 }

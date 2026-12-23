@@ -1,0 +1,17 @@
+#!/usr/bin/awk -f
+# Draws the Mandelbrot set in text, with floating point that the C library has to emulate.
+BEGIN {
+  for (y = -1.2; y <= 1.2; y += 0.1091) {
+    line = ""
+    for (x = -2.1; x < 0.8; x += 0.0372) {
+      a = b = 0
+      for (n = 0; n < 27 && a * a + b * b < 4; n++) {
+        t = a * a - b * b + x
+        b = 2 * a * b + y
+        a = t
+      }
+      line = line substr(" .:-=+*#%@", 1 + n / 3, 1)
+    }
+    print line
+  }
+}

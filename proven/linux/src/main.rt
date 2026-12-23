@@ -1,0 +1,57 @@
+//! `linux KERNEL TREE SECONDS [TEXT]` runs Linux for so many seconds of its own time, types the text
+//! after the first two, and prints what appears on its terminal.
+
+#![targets("x86_64-linux")]
+
+use std::io::Write;
+
+use computer::{Power, boot};
+
+/// 32 MiB, as the device tree says
+const RAM_SIZE: usize = 0x200_0000;
+/// Ticks in a second of the computer's own time
+const SECOND: u64 = 50_000_000;
+
+#[unconfined]
+fn main() -> u8 {
+    let mut arguments = std::env::args();
+    let _path = arguments.next();
+    let (Some(kernel), Some(tree), Some(seconds)) = (arguments.next(), arguments.next(), arguments.next())
+    else {
+        eprintln!("usage: linux KERNEL TREE SECONDS [TEXT]");
+        return 2;
+    };
+    let (Ok(kernel), Ok(tree)) = (std::fs::read(kernel.as_str()), std::fs::read(tree.as_str())) else {
+        eprintln!("a file can't be read");
+        return 2;
+    };
+    let Ok(seconds) = seconds.as_str().parse::<u32>() else {
+        eprintln!("not a number of seconds");
+        return 2;
+    };
+    let Some(mut it) = boot(&kernel, &tree, RAM_SIZE) else {
+        eprintln!("the kernel doesn't fit in RAM");
+        return 2;
+    };
+    let mut printed = 0;
+    for second in 0..seconds {
+        if second == 2 {
+            if let Some(text) = arguments.next() {
+                it.type_in(text.as_str().as_bytes());
+                it.type_in(b"\r");
+            }
+        }
+        it.run(SECOND);
+        if let Some(new) = it.devices.shown.get(printed..) {
+            // Nothing useful is left to do if our own output is closed.
+            let _ = std::io::stdout().write_all(new);
+        }
+        printed = it.devices.shown.len();
+        if it.power == Power::Off {
+            break;
+        }
+    }
+    eprintln!("{} instructions, pc {:#x}, cause {:#x}, detail {:#x}",
+        it.control.retired, it.machine.pc, it.control.cause, it.control.detail);
+    0
+}

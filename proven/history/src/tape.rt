@@ -1,0 +1,169 @@
+//! The recording of a computer: how it started, what was typed, and some snapshots.
+
+use computer::Computer;
+
+use crate::snapshot::{self, Snapshot};
+
+ghost { from native.List use get_elem?, length, take };
+ghost { from std.List use [], ◌++◌, ◌∷◌ };
+
+/// How many ticks are in a slice. It is 5 ms of the computer's time.
+pub const SLICE: u64 = 250_000;
+
+/// What the recording has for a slice before which nothing was typed. Others have the byte.
+pub const NOTHING: u16 = 256;
+
+/// A snapshot is taken each time that this many slices were played, which is a second.
+const EVERY: usize = 200;
+
+/// The most snapshots to keep. In a full list, every other one of the older half goes. So they are
+/// close together for what just happened, and further apart the longer ago it was.
+const MOST_SNAPSHOTS: usize = 64;
+
+#[derive(Drop)]
+pub struct Tape {
+    start: Computer,
+    /// What was typed before each slice so far
+    keys: Vec<u16>,
+    snapshots: Vec<Snapshot>,
+    /// How many of the slices come before `state`. It is fewer than there are after going back.
+    position: usize,
+    state: Computer,
+    ghost within: { position ≤ length keys },
+    ghost played: { state ≡ specs.play specs.slice start (take position keys) },
+    ghost right: { (i : ℕ) (it : specs.Snapshot) → get_elem? snapshots i ≡ Some it → specs.Right specs.slice start keys it },
+}
+
+/// Runs the computer for one slice, after this was typed.
+pub fn play_slice(state: &mut Computer, key: u16)
+    ensures { state.new ≡ specs.moment specs.slice state.old key }
+{
+    if key < NOTHING {
+        state.type_in(&[key as u8]);
+    }
+    state.run(SLICE);
+}
+
+impl Tape {
+    pub fn new(start: Computer) -> Tape
+        ensures { result.start ≡ start }
+        ensures { result.keys ≡ [] }
+    {
+        let state = start.clone();
+        Tape { start, keys: Vec::new(), snapshots: Vec::new(), position: 0, state }
+    }
+
+    /// The computer after the latest slice
+    pub fn state(&self) -> &Computer
+        ensures { result.now ≡ self.now.state }
+    {
+        &self.state
+    }
+
+    /// How many slices come before the computer's state
+    pub fn position(&self) -> usize
+        ensures { result ≡ self.now.position }
+    {
+        self.position
+    }
+
+    /// How many slices there are
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now.keys }
+    {
+        self.keys.len()
+    }
+
+    /// Plays on by one slice, after this was typed. After going back, this forgets the slices that
+    /// came later.
+    pub fn record(&mut self, key: u16)
+        ensures same_start { self.new.start ≡ self.old.start }
+        ensures adds { self.new.keys ≡ take self.old.position self.old.keys ++ [ key ] }
+        ensures moves { self.new.position ≡ self.old.position + 1 }
+    {
+        if self.position < self.keys.len() {
+            self.forget_later();
+        }
+        play_slice(&mut self.state, key);
+        self.keys.push(key);
+        self.position += 1;
+        if self.position % EVERY == 0 {
+            if self.snapshots.len() >= MOST_SNAPSHOTS {
+                self.thin_out();
+            }
+            self.snapshots.push(snapshot::take(&self.start, &self.state, self.position));
+        }
+    }
+
+    /// Goes to the moment after `count` slices. It changes nothing of the recording, so it can also
+    /// go forward. If there aren't so many, it stays where it is.
+    pub fn go_to(&mut self, count: usize)
+        ensures same_start { self.new.start ≡ self.old.start }
+        ensures same_keys { self.new.keys ≡ self.old.keys }
+        ensures arrives { count ≤ length self.old.keys → self.new.state ≡ specs.play specs.slice self.old.start (take count self.old.keys) }
+        ensures there { count ≤ length self.old.keys → self.new.position ≡ count }
+        ensures refuses { length self.old.keys < count → self.new ≡ self.old }
+    {
+        if count > self.keys.len() {
+            return;
+        }
+
+        // The latest snapshot that isn't after that moment
+        let mut from = 0;
+        let mut best = None;
+        let mut index = 0;
+        while index < self.snapshots.len() {
+            let at = self.snapshots[index].machine.count;
+            if at <= count && at >= from {
+                from = at;
+                best = Some(index);
+            }
+            index += 1;
+        }
+        // The present state is better if it lies in between.
+        if self.position < from || self.position > count {
+            self.state = match best {
+                Some(index) => snapshot::restore(&self.snapshots[index], &self.start),
+                None => self.start.clone(),
+            };
+            self.position = from;
+        }
+
+        while self.position < count {
+            play_slice(&mut self.state, self.keys[self.position]);
+            self.position += 1;
+        }
+    }
+
+    /// Drops the slices after the present moment.
+    fn forget_later(&mut self)
+        ensures { self.new.start ≡ self.old.start }
+        ensures { self.new.state ≡ self.old.state }
+        ensures { self.new.position ≡ self.old.position }
+        ensures { self.new.keys ≡ take self.old.position self.old.keys }
+    {
+        let mut index = 0;
+        while index < self.snapshots.len() {
+            if self.snapshots[index].machine.count > self.position {
+                let _ = self.snapshots.remove(index);
+            } else {
+                index += 1;
+            }
+        }
+        self.keys.truncate(self.position);
+    }
+
+    /// Drops every other snapshot of the older half.
+    fn thin_out(&mut self)
+        ensures { self.new.start ≡ self.old.start }
+        ensures { self.new.state ≡ self.old.state }
+        ensures { self.new.position ≡ self.old.position }
+        ensures { self.new.keys ≡ self.old.keys }
+    {
+        let mut index = 0;
+        while index < MOST_SNAPSHOTS / 4 && index < self.snapshots.len() {
+            let _ = self.snapshots.remove(index);
+            index += 1;
+        }
+    }
+}

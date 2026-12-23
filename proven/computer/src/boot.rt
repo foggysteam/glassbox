@@ -1,0 +1,32 @@
+//! A computer with an operating system in its RAM
+
+use rulebook::{RAM_LIMIT, RAM_START, State};
+
+use crate::Computer;
+
+ghost { from native.List use replicate, length };
+
+/// The register that a kernel finds the address of its device tree in
+const TREE: usize = 11;
+
+/// Puts a kernel at the start of RAM, and the device tree that describes the computer at the end. It
+/// gives nothing if they don't fit.
+pub fn boot(kernel: &[u8], tree: &[u8], ram_size: usize) -> Option<Computer>
+    ensures {
+        (it : specs.Computer) → result ≡ Some it
+            → it.machine.ram ≡ kernel.now ++ (replicate (ram_size - length kernel.now - length tree.now) 0 ++ tree.now)
+    }
+{
+    if ram_size > RAM_LIMIT || kernel.len() > ram_size || tree.len() > ram_size - kernel.len() {
+        return None;
+    }
+    let tree_start = ram_size - tree.len();
+    let gap: Vec<u8> = Vec::zeroed(tree_start - kernel.len());
+    let mut ram = Vec::with_capacity(ram_size);
+    ram.extend_from_slice(kernel);
+    ram.extend_from_slice(&gap);
+    ram.extend_from_slice(tree);
+    let mut registers = [0; 32];
+    registers[TREE] = RAM_START.wrapping_add(tree_start as u32);
+    Some(Computer::new(State { pc: RAM_START, registers, ram }))
+}

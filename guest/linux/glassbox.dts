@@ -1,0 +1,76 @@
+/dts-v1/;
+
+// What the computer has, for Linux to read. `proven/computer/specs/Rules.antt` defines each device.
+/ {
+	#address-cells = <1>;
+	#size-cells = <1>;
+	compatible = "glassbox";
+	model = "Glassbox";
+
+	chosen {
+		bootargs = "earlycon=uart8250,mmio,0x10000000 console=ttyS0,4000000";
+	};
+
+	memory@80000000 {
+		device_type = "memory";
+		reg = <0x80000000 0x2000000>;
+	};
+
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+		// One tick is one instruction, and is taken to be 20 ns.
+		timebase-frequency = <50000000>;
+
+		cpu@0 {
+			device_type = "cpu";
+			reg = <0>;
+			compatible = "riscv";
+			riscv,isa = "rv32ima";
+			riscv,isa-base = "rv32i";
+			riscv,isa-extensions = "i", "m", "a", "zicsr", "zifencei";
+			mmu-type = "riscv,none";
+
+			intc: interrupt-controller {
+				#interrupt-cells = <1>;
+				interrupt-controller;
+				compatible = "riscv,cpu-intc";
+			};
+		};
+	};
+
+	soc {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		compatible = "simple-bus";
+		ranges;
+
+		serial@10000000 {
+			compatible = "ns16550a";
+			reg = <0x10000000 0x100>;
+			// Linux asks it for news less often the slower it takes it to be.
+			clock-frequency = <64000000>;
+			// It is always ready, so much can be sent at once.
+			fifo-size = <1024>;
+			tx-threshold = <1>;
+		};
+
+		timer@2000000 {
+			compatible = "sifive,clint0", "riscv,clint0";
+			reg = <0x2000000 0x10000>;
+			interrupts-extended = <&intc 3>, <&intc 7>;
+		};
+
+		switch: syscon@100000 {
+			compatible = "syscon";
+			reg = <0x100000 0x1000>;
+		};
+
+		poweroff {
+			compatible = "syscon-poweroff";
+			regmap = <&switch>;
+			offset = <0>;
+			value = <0x5555>;
+		};
+	};
+};

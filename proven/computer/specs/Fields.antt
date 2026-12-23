@@ -1,0 +1,9 @@
+-- What the derived `==` compares: which variant it is.
+
+from Rattle.computer.specs.Rules use Asleep, Off, Power, Running
+from std.Logic use inl, inr, ◌⊎◌
+
+abbrev pub Power-fields : Power → Unit {0} ⊎ (Unit {0} ⊎ (Unit {0} ⊎ ⊥))
+Power-fields Running = inl tt
+Power-fields Asleep = inr (inl tt)
+Power-fields Off = inr (inr (inl tt))

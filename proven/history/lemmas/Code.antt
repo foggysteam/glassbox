@@ -1,0 +1,8 @@
+-- What the code has a number for
+
+from Rattle.history.specs use slice
+from std.Path use refl, ◌≡◌
+
+pub slice_is : slice ≡ 250000
+unfolding slice
+slice_is = refl

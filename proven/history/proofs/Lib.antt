@@ -1,0 +1,130 @@
+-- What the default tactic leaves open. It proves the rest.
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+from Prim.Native.Nat use ◌+◌
+from Rattle.core.specs.Lemmas.Auto use with_elements
+from Rattle.computer.specs use ticks, type_in
+from Rattle.history.specs use slice
+from Rattle.history.specs.Lemmas.Code use slice_is
+from Rattle.history.specs.Lemmas.Recording use
+    Sound_tape, forgets, grows, inside, removed, replays, restored_size, same_size, snaps, taken_right
+from Rattle.history.specs.Lemmas.Sizes use moment_keeps
+use Rattle.history.crate.needs as needs
+from Rattle.rewind.specs.Lemmas.Recording use all_of
+from Rattle.rewind.specs.Lemmas.Replay use ram_restored
+from native.Bool use ltb
+from native.List use drop, take
+from std.Bool use cond
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+pub snapshot-take-returns-clause-right {𝓁} : needs.snapshot-take-returns-clause-right-goal {𝓁}
+snapshot-take-returns-clause-right known =
+    grind (ram_restored known.take.result.pages known.fields_of-start.machine.ram
+      known.fields_of-now.machine.ram known.take.ensures.same_ram, with_elements)
+
+pub tape-play_slice-returns {𝓁} : needs.tape-play_slice-returns-goal {𝓁}
+tape-play_slice-returns known =
+    let typed : known.if-key-lt256.state
+        ≡ cond (ltb known.args.key 256) (type_in known.args.state.old (known.args.key ∷ []))
+          known.args.state.old =
+      elim known.if-key-lt256.branch [
+        | inl way ↦ grind only (way.if-key-lt256.is, way.type_in.ensures.value, way.state-is)
+        | inr way ↦ grind only (way.if-key-lt256.is, way.state-is)
+      ] in
+    known.run.ensures.value
+      ∙ ap (λ count. ticks count known.if-key-lt256.state) (sym slice_is)
+      ∙ ap (ticks slice) typed
+
+-- ---- The recording
+
+pub tape-impl-Tape-record-invariant_of-self {𝓁} : needs.tape-impl-Tape-record-invariant_of-self-goal {𝓁}
+tape-impl-Tape-record-invariant_of-self known =
+    let sound : Sound_tape slice known.if-position-len.self-start known.if-position-len.self-keys
+          known.if-position-len.self-snapshots known.if-position-len.self-position
+          known.if-position-len.self-state = record {
+        within = known.invariant_of-self.within;
+        played = known.invariant_of-self.played;
+        right = known.invariant_of-self.right;
+    } in
+    let next = grows slice known.if-position-len.self-start known.if-position-len.self-keys
+        known.if-position-len.self-snapshots known.if-position-len.self-position
+        known.if-position-len.self-state known.args.key sound (grind (with_elements)) in
+    grind (next.within, next.played, next.right)
+
+pub tape-impl-Tape-record-take-requires {𝓁} : needs.tape-impl-Tape-record-take-requires-goal {𝓁}
+tape-impl-Tape-record-take-requires known =
+    elim known.if-len-ge64.branch [
+      | inl way ↦ grind (same_size slice way.borrow-thin_out.new.start way.borrow-thin_out.new.state
+          (take way.borrow-thin_out.new.position way.borrow-thin_out.new.keys)
+          way.ranges-returned-self.self-invariant.played)
+      | inr way ↦ grind (same_size, moment_keeps)
+    ]
+
+pub tape-impl-Tape-record-invariant_of-self-2 {𝓁} : needs.tape-impl-Tape-record-invariant_of-self-2-goal {𝓁}
+tape-impl-Tape-record-invariant_of-self-2 known =
+    let sound : Sound_tape slice known.if-position-len.self-start known.if-position-len.self-keys
+          known.if-position-len.self-snapshots known.if-position-len.self-position
+          known.if-position-len.self-state = record {
+        within = known.invariant_of-self.within;
+        played = known.invariant_of-self.played;
+        right = known.invariant_of-self.right;
+    } in
+    let next = grows slice known.if-position-len.self-start known.if-position-len.self-keys
+        known.if-position-len.self-snapshots known.if-position-len.self-position
+        known.if-position-len.self-state known.args.key sound (grind (with_elements)) in
+    elim known.if-position-eq0.branch [
+      | inl way ↦
+          let kept : Sound_tape slice way.if-len-ge64.self-start way.if-len-ge64.self-keys
+                way.if-len-ge64.self-snapshots way.if-len-ge64.self-position
+                way.if-len-ge64.self-state = record {
+              within = grind (next.within);
+              played = grind (next.played);
+              right = λ i it is. grind (next.right i it);
+          } in
+          let right = taken_right slice way.if-len-ge64.self-start way.if-len-ge64.self-state
+              way.if-len-ge64.self-keys way.take.result (grind (kept.within)) (grind (kept.played))
+              (grind) in
+          let more = snaps slice way.if-len-ge64.self-start way.if-len-ge64.self-keys
+              way.if-len-ge64.self-snapshots way.if-len-ge64.self-position
+              way.if-len-ge64.self-state way.take.result kept right in
+          grind (more.within, more.played, more.right)
+      | inr way ↦ grind (next.within, next.played, next.right)
+    ]
+
+pub tape-impl-Tape-record-returns-clause-adds {𝓁} : needs.tape-impl-Tape-record-returns-clause-adds-goal {𝓁}
+tape-impl-Tape-record-returns-clause-adds known =
+    grind (all_of known.args.self.old.keys known.args.self.old.position, with_elements)
+
+pub tape-impl-Tape-go_to-restore-state-requires {𝓁} : needs.tape-impl-Tape-go_to-restore-state-requires-goal {𝓁}
+tape-impl-Tape-go_to-restore-state-requires known =
+    let right = known.ranges.self-invariant.right known.in-Some.field-0 known.element-value.value
+        (grind) in
+    grind (restored_size slice known.args.self.old.start known.args.self.old.keys
+      known.element-value.value right, with_elements)
+
+pub tape-impl-Tape-go_to-loop-self-preserved {𝓁} : needs.tape-impl-Tape-go_to-loop-self-preserved-goal {𝓁}
+tape-impl-Tape-go_to-loop-self-preserved known =
+    let next = replays slice known.args.self.old.start known.loop-self.self-state
+        known.borrow-play_slice.new known.args.self.old.keys known.loop-self.self-position
+        known.element-value.value (grind) (grind) (grind) (grind) in
+    grind (next)
+
+pub tape-impl-Tape-forget_later-loop-index-preserved {𝓁} : needs.tape-impl-Tape-forget_later-loop-index-preserved-goal {𝓁}
+tape-impl-Tape-forget_later-loop-index-preserved known = grind (removed)
+
+pub tape-impl-Tape-forget_later-invariant_of-self {𝓁} : needs.tape-impl-Tape-forget_later-invariant_of-self-goal {𝓁}
+tape-impl-Tape-forget_later-invariant_of-self known =
+    let next = forgets slice known.args.self.old.start known.args.self.old.keys
+        known.loop-index.self-snapshots known.args.self.old.position known.args.self.old.state
+        known.ranges.self-invariant.within known.ranges.self-invariant.played
+        (λ i it is. grind (known.loop-index.invariant i it is, inside known.loop-index.self-snapshots i it is, with_elements)) in
+    grind (next.within, next.played, next.right)
+
+pub tape-impl-Tape-thin_out-loop-index-preserved {𝓁} : needs.tape-impl-Tape-thin_out-loop-index-preserved-goal {𝓁}
+tape-impl-Tape-thin_out-loop-index-preserved known = grind (removed)

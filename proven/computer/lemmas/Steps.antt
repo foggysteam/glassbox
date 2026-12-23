@@ -1,0 +1,105 @@
+-- What the machine's step tells the computer around it.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌-◌
+from Rattle.rulebook.specs.Rulebook use
+    AddUpperToPc, BadFetch, BadLoad, BadStore, BadWord, Branch, Breakpoint, CalledHost,
+    Continue, Fault, Faulted, Fence, HitBreakpoint, Instruction, Jump, JumpRegister, Load, LoadUpper,
+    Machine, Outcome, Store, SystemCall, WithConstant, WithRegister, Word, add, decode, execute,
+    fault, in_ram, machine, ram_start, run_word, step, value_at
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Option use Option, none, some
+from std.Path use refl, subst, sym, ◌≡◌
+
+-- Where the machine is after each outcome: a call or a breakpoint only moved `pc`, and a fault
+-- changed nothing.
+abbrev pub Left : (before : Machine) → Machine × Outcome → Type 0
+Left before after =
+    elim after.1 as (λ _. Type 0) [
+      | Continue ↦ before ≡ before
+      | CalledHost ↦ after.0 ≡ machine (add before.pc 4) before.registers before.ram
+      | HitBreakpoint ↦ after.0 ≡ machine (add before.pc 4) before.registers before.ram
+      | Faulted _ ↦ after.0 ≡ before
+    ]
+
+either : (m : Machine) (b : Bool) (next : Machine) (it : Fault)
+    → Left m (cond {A = Machine × Outcome} b (next, Continue) (fault m it))
+either m true next it = refl
+either m false next it = refl
+
+executed : (m : Machine) (it : Instruction) → Left m (execute m it)
+executed m (LoadUpper _ _) = refl
+executed m (AddUpperToPc _ _) = refl
+executed m (Jump _ _) = either m _ _ _
+executed m (JumpRegister _ _ _) = either m _ _ _
+executed m (Branch _ _ _ _) = either m _ _ _
+executed m (Load _ _ _ _ _) = either m _ _ _
+executed m (Store _ _ _ _) = either m _ _ _
+executed m (WithConstant _ _ _ _) = refl
+executed m (WithRegister _ _ _ _) = refl
+executed m Fence = refl
+executed m SystemCall = refl
+executed m Breakpoint = refl
+
+ran : (m : Machine) (word : ℕ) → Left m (run_word m word)
+ran m word = by_case (decode word)
+  where
+    by_case : (it : Option Instruction) → Left m
+        (elim it as (λ _. Machine × Outcome) [
+          | some found ↦ execute m found
+          | none ↦ fault m (BadWord word)
+        ])
+    by_case (some it) = executed m it
+    by_case none = refl
+
+pub stepped : (m : Machine) → Left m (step m)
+stepped m = by_case _
+  where
+    by_case : (b : Bool) → Left m
+        (cond {A = Machine × Outcome} b (run_word m (value_at m.ram (m.pc - ram_start) Word))
+          (fault m (BadFetch m.pc)))
+    by_case true = ran m (value_at m.ram (m.pc - ram_start) Word)
+    by_case false = refl
+
+-- A load or a store can only fail once its instruction was fetched.
+pub load_was_fetched : (m : Machine) (address : ℕ) → step m ≡ (m, Faulted (BadLoad address))
+    → in_ram m.ram m.pc 4 ≡ true
+load_was_fetched m address is = by_case (eqb (m.pc % 4) 0) (in_ram m.ram m.pc 4) is
+  where
+    by_case : (aligned inside : Bool)
+        → cond {A = Machine × Outcome} (aligned && inside)
+            (run_word m (value_at m.ram (m.pc - ram_start) Word)) (fault m (BadFetch m.pc))
+          ≡ (m, Faulted (BadLoad address))
+        → inside ≡ true
+    by_case _ true _ = refl
+    by_case true false never = absurd grind_qf
+    by_case false false never = absurd grind_qf
+
+pub store_was_fetched : (m : Machine) (address : ℕ) → step m ≡ (m, Faulted (BadStore address))
+    → in_ram m.ram m.pc 4 ≡ true
+store_was_fetched m address is = by_case (eqb (m.pc % 4) 0) (in_ram m.ram m.pc 4) is
+  where
+    by_case : (aligned inside : Bool)
+        → cond {A = Machine × Outcome} (aligned && inside)
+            (run_word m (value_at m.ram (m.pc - ram_start) Word)) (fault m (BadFetch m.pc))
+          ≡ (m, Faulted (BadStore address))
+        → inside ≡ true
+    by_case _ true _ = refl
+    by_case true false never = absurd grind_qf
+    by_case false false never = absurd grind_qf
+
+-- The same facts, as the code around the machine needs them
+pub after_fault : (before after : Machine) (it : Fault) → (after, Faulted it) ≡ step before
+    → step after ≡ (after, Faulted it)
+after_fault before after it is = grind_qf (is, stepped_as (after, Faulted it) is)
+  where
+    stepped_as : (to : Machine × Outcome) → to ≡ step before → Left before to
+    stepped_as to same = subst (Left before) (sym same) (stepped before)
+
+pub after_call : (before after : Machine) → (after, CalledHost) ≡ step before
+    → after ≡ machine (add before.pc 4) before.registers before.ram
+after_call before after is = subst (Left before) (sym is) (stepped before)
+
+pub after_breakpoint : (before after : Machine) → (after, HitBreakpoint) ≡ step before
+    → after ≡ machine (add before.pc 4) before.registers before.ram
+after_breakpoint before after is = subst (Left before) (sym is) (stepped before)

@@ -16,6 +16,11 @@ if [ ! -d $tests ]; then
 fi
 [ "$(git -C $tests rev-parse HEAD)" = $commit ] || { echo "$tests is not at $commit" >&2; exit 1; }
 
+env=$tests/env
+if [ ! -e $env/p/riscv_test.h ]; then
+  git -C $tests submodule update -q --init --depth 1 env
+fi
+
 compile() {
   riscv64-unknown-elf-gcc -march=rv32im_zifencei -mabi=ilp32 -mcmodel=medany -static \
     -nostdlib -nostartfiles -T guest/link.ld -Wl,--no-warn-rwx-segments "$@"
@@ -32,6 +37,21 @@ for suite in rv32ui rv32um; do
   mkdir -p $out/official/$suite
   for source in $tests/isa/$suite/*.S; do
     compile -Iguest -I$tests/isa/macros/scalar "$source" -o "$out/official/$suite/$(basename "$source" .S)"
+    count=$((count + 1))
+  done
+done
+
+# The same tests and some more, with their own startup code, for the whole computer
+for suite in rv32ui rv32um rv32ua rv32mi; do
+  mkdir -p $out/official/computer/$suite
+  for source in $tests/isa/$suite/*.S; do
+    name=$(basename "$source" .S)
+    riscv64-unknown-elf-gcc -march=rv32ima_zicsr_zifencei -mabi=ilp32 -mcmodel=medany -static \
+      -nostdlib -nostartfiles -T guest/official.ld -Wl,--no-warn-rwx-segments \
+      -I$env/p -I$env -I$tests/isa/macros/scalar "$source" -o $out/official/computer/$suite/$name.elf
+    riscv64-unknown-elf-objcopy -O binary $out/official/computer/$suite/$name.elf \
+      $out/official/computer/$suite/$name
+    rm $out/official/computer/$suite/$name.elf
     count=$((count + 1))
   done
 done

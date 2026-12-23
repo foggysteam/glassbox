@@ -5,6 +5,7 @@ rattle_binary(
     name = "official",
     proved = False,
     deps = [
+        "//computer",
         "//runner",
         "@rattle//library/std",
     ],

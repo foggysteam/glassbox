@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Linux on Glassbox</title>
+<style>
+  body { margin: 0; min-height: 100vh; display: grid; place-content: center; justify-items: center;
+    gap: 14px; background: #0c0e14; color: #aab2c5; font: 16px/1.5 system-ui, sans-serif; }
+  /* 80 columns and 24 lines, and as large as fits */
+  #screen { box-sizing: content-box; width: calc(80ch + 12px); height: calc(24 * 1.25em);
+    overflow: hidden scroll;
+    margin: 0; padding: 14px 6px 14px 16px; border: 1px solid #232838; border-radius: 6px;
+    background: #000; color: #d7dce8; outline: none;
+    font: min(16px, 1.95vw, 2.4vh)/1.25 ui-monospace, "Cascadia Mono", Consolas, monospace;
+    scrollbar-width: thin; scrollbar-color: #3a4156 #000; }
+  body:has(#keys:focus) #screen { border-color: #6ea8fe; }
+  /* It gets what is typed, and is never seen. */
+  #keys { position: fixed; width: 1px; height: 1px; padding: 0; border: 0; opacity: 0; resize: none; }
+  #cursor { background: #6ea8fe; color: #000; }
+  .s1 { font-weight: bold; }
+  .s7 { background: #d7dce8; color: #000; }
+  .s31 { color: #f07178; } .s32 { color: #8fd18a; } .s33 { color: #e5c07b; } .s34 { color: #7aa7ff; }
+  .s35 { color: #c792ea; } .s36 { color: #6fd3d8; } .s30 { color: #7a8194; } .s37 { color: #fff; }
+  body.past #screen { border-color: #d9a441; }
+  .past #cursor { background: #d9a441; }
+  #film { display: flex; align-items: center; gap: 12px; width: 100%; }
+  #film input { flex: 1; min-width: 0; accent-color: #6ea8fe; }
+  .past #film input { accent-color: #d9a441; }
+  #film button { width: 84px; padding: 4px 0; border: 1px solid #3a4156; border-radius: 4px;
+    background: #171b26; color: inherit; font: inherit; }
+  #time { min-width: 13ch; text-align: right; font-variant-numeric: tabular-nums; }
+  p { margin: 0; min-height: 1.5em; font-variant-numeric: tabular-nums; }
+</style>
+<pre id="screen" role="log" aria-label="Terminal"></pre>
+<textarea id="keys" aria-label="Type into the terminal" autocapitalize="off" autocomplete="off"
+  spellcheck="false"></textarea>
+<div id="film">
+  <button id="pause">Pause</button>
+  <input id="slider" type="range" min="0" max="1" value="0" aria-label="Moment in time">
+  <span id="time"></span>
+</div>
+<p id="status" role="status"></p>
+<script type="module">
+  const COLUMNS = 80, LINES = 24, SLICES_PER_SECOND = 200
+  const $ = id => document.getElementById(id)
+  const screen = $("screen"), keys = $("keys"), slider = $("slider"), pause = $("pause")
+
+  // ---- The terminal. All of its text is part of the computer's state, so after going back it is
+  // ---- simply drawn again from its first byte.
+  // A line is a list of cells, and a cell is a character and its style.
+  let lines, row, column, saved, escape, decoder, style
+  let shown = 0
+  function clear() {
+    lines = [[]]
+    row = column = shown = 0
+    saved = [0, 0]
+    escape = null
+    style = ""
+    decoder = new TextDecoder()
+  }
+  const top = () => Math.max(0, lines.length - LINES)
+  function put(character) {
+    if (column >= COLUMNS) { column = 0; down() }
+    const line = lines[row]
+    while (line.length < column) line.push([" ", ""])
+    line[column++] = [character, style]
+  }
+  function down() {
+    if (++row >= lines.length) lines.push([])
+  }
+  function moveTo(line, at) {
+    row = top() + Math.min(LINES - 1, Math.max(0, line))
+    column = Math.min(COLUMNS - 1, Math.max(0, at))
+    while (lines.length <= row) lines.push([])
+  }
+  function control(numbers, letter) {
+    const n = numbers.split(";").map(Number)
+    const count = n[0] || 1
+    if (letter === "m") {
+      for (const it of n) {
+        if (it === 0) style = ""
+        else if (it === 1 || it === 7 || (it >= 30 && it <= 37)) style += " s" + it
+        else if (it === 39) style = style.replace(/ s3\d/g, "")
+      }
+    } else if (letter === "A") moveTo(row - top() - count, column)
+    else if (letter === "B") moveTo(row - top() + count, column)
+    else if (letter === "C") column = Math.min(COLUMNS - 1, column + count)
+    else if (letter === "D") column = Math.max(0, column - count)
+    else if (letter === "H" || letter === "f") moveTo(count - 1, (n[1] || 1) - 1)
+    else if (letter === "K") {
+      if (n[0] === 0) lines[row].length = Math.min(lines[row].length, column)
+      else for (let i = 0; i < (n[0] === 2 ? lines[row].length : column); i++) lines[row][i] = [" ", ""]
+    } else if (letter === "J") {
+      if (n[0] === 2) for (let i = top(); i < lines.length; i++) lines[i] = []
+      else if (n[0] === 0) {
+        lines[row].length = Math.min(lines[row].length, column)
+        for (let i = row + 1; i < lines.length; i++) lines[i] = []
+      }
+    }
+  }
+  function write(bytes) {
+    shown += bytes.length
+    for (const character of decoder.decode(bytes, { stream: true })) {
+      if (escape !== null) {
+        escape += character
+        if (escape === "[" || /^\[[0-9;?]*$/.test(escape)) continue
+        const found = escape.match(/^\[([0-9;]*)([A-Za-z])$/)
+        if (found) control(found[1], found[2])
+        else if (escape === "7") saved = [row, column]
+        else if (escape === "8") [row, column] = saved
+        escape = null
+      } else if (character === "\x1b") escape = ""
+      else if (character === "\n") down()
+      else if (character === "\r") column = 0
+      else if (character === "\b") column = Math.max(0, column - 1)
+      else if (character === "\t") column = Math.min(COLUMNS - 1, (column | 7) + 1)
+      else if (character >= " ") put(character)
+    }
+  }
+  // Adds cells to the end of the screen, with one element for each run of the same style.
+  function add(cells, to) {
+    let text = "", last = ""
+    const flush = () => {
+      if (text === "") return
+      if (last === "") to.append(text)
+      else {
+        const span = document.createElement("span")
+        span.className = last
+        span.textContent = text
+        to.append(span)
+      }
+      text = ""
+    }
+    for (const [character, style] of cells) {
+      if (style !== last) { flush(); last = style }
+      text += character
+    }
+    flush()
+  }
+  function draw() {
+    const all = document.createDocumentFragment()
+    for (let i = Math.max(0, lines.length - 2000); i < lines.length; i++) {
+      if (i !== row) add(lines[i], all)
+      else {
+        const padding = Array(Math.max(0, column - lines[row].length)).fill([" ", ""])
+        add([...lines[row].slice(0, column), ...padding], all)
+        const cursor = document.createElement("span")
+        cursor.id = "cursor"
+        cursor.textContent = lines[row][column]?.[0] ?? " "
+        all.append(cursor)
+        add(lines[row].slice(column + 1), all)
+      }
+      if (i < lines.length - 1) all.append("\n")
+    }
+    // Whoever scrolled up is reading there.
+    const follow = screen.scrollHeight - screen.scrollTop - screen.clientHeight < 40
+    screen.replaceChildren(all)
+    if (follow) screen.scrollTop = screen.scrollHeight
+  }
+
+  // ---- The keyboard
+  let typed = []
+  const special = {
+    Enter: "\r", Backspace: "\x7f", Tab: "\t", Escape: "\x1b", ArrowUp: "\x1b[A",
+    ArrowDown: "\x1b[B", ArrowRight: "\x1b[C", ArrowLeft: "\x1b[D", Home: "\x1b[H", End: "\x1b[F",
+    Delete: "\x1b[3~",
+  }
+  function type(text) {
+    typed.push(...new TextEncoder().encode(text))
+    // Whoever types in the past wants to go on from there.
+    if (paused && !off) setPaused(false)
+  }
+  keys.addEventListener("keydown", event => {
+    if (event.metaKey || event.altKey || event.isComposing) return
+    const letter = event.key.toUpperCase()
+    // Ctrl+V pastes.
+    if (event.ctrlKey && /^[A-Z]$/.test(letter) && letter !== "V")
+      type(String.fromCharCode(letter.charCodeAt(0) - 64))
+    else if (!event.ctrlKey && event.key in special) type(special[event.key])
+    else return
+    event.preventDefault()
+  })
+  // All other text, also from a phone's keyboard or the clipboard
+  keys.addEventListener("input", event => {
+    if (event.isComposing) return
+    type(keys.value.replace(/\r?\n/g, "\r"))
+    keys.value = ""
+  })
+  keys.addEventListener("compositionend", () => { type(keys.value); keys.value = "" })
+  // Whoever selected text wants to copy it.
+  screen.addEventListener("click", () => { if (getSelection().isCollapsed) keys.focus() })
+
+  // ---- Time
+  // Only one of these runs at a time: `play`, or `look` while time stands still.
+  let busy = false, paused = false, off = false
+  let wanted = null
+
+  pause.addEventListener("click", () => { setPaused(!paused); keys.focus() })
+  slider.addEventListener("input", () => {
+    wanted = Number(slider.value)
+    setPaused(true)
+    look()
+  })
+  slider.addEventListener("change", () => keys.focus())
+
+  function setPaused(value) {
+    paused = value
+    pause.textContent = paused ? "Play" : "Pause"
+    if (!paused) play()
+  }
+  const clock = slices => {
+    const seconds = slices / SLICES_PER_SECOND
+    return Math.floor(seconds / 60) + ":" + (seconds % 60).toFixed(1).padStart(4, "0")
+  }
+
+  // A request can get lost on its way. Only an emulator that stays silent has stopped.
+  async function ask(path, tries = 10) {
+    try {
+      const reply = await fetch(path)
+      return [reply.headers.get("Computer").split(" "), new Uint8Array(await reply.arrayBuffer())]
+    } catch (error) {
+      if (tries === 1) throw error
+      await new Promise(done => setTimeout(done, 200))
+      return ask(path, tries - 1)
+    }
+  }
+  let position = 0
+  function take([words, bytes]) {
+    const [from, , total, , instructions] = words.map(Number)
+    position = Number(words[1])
+    off = words[5] === "off"
+    if (from !== shown) clear()
+    if (bytes.length > 0 || from === 0) {
+      write(bytes)
+      draw()
+    }
+    slider.max = Math.max(1, total)
+    if (wanted === null) slider.value = position
+    $("time").textContent = clock(position) + " / " + clock(total)
+    const past = position < total
+    document.body.classList.toggle("past", past)
+    $("status").textContent = past
+      ? "You are in the past. Type, or press Play, to go on from here. What came later is then forgotten."
+      : off ? "The computer is off. Drag the bar to go back."
+      : instructions.toLocaleString("en") + " instructions" + (words[5] === "asleep" ? ", asleep" : "")
+  }
+
+  // Shows the moment that the bar is at. Going back can take a while, so it skips the moments that
+  // the bar has already left.
+  async function look() {
+    if (busy) return
+    busy = true
+    try {
+      while (paused && wanted !== null) {
+        const slices = wanted
+        const reply = await ask("/go/" + slices)
+        if (wanted === slices) wanted = null
+        clear()
+        take(reply)
+      }
+    } catch { lost() }
+    busy = false
+    if (!paused) play()
+  }
+
+  // Runs the computer at the pace of real time, or as fast as it can.
+  async function play() {
+    if (busy) return
+    busy = true
+    let last = performance.now()
+    try {
+      while (!paused) {
+        const slices = Math.min(20, Math.floor((performance.now() - last) * SLICES_PER_SECOND / 1000))
+        if (slices === 0 && typed.length === 0) {
+          await new Promise(done => setTimeout(done, 5))
+          continue
+        }
+        last = Math.max(last + slices * 1000 / SLICES_PER_SECOND, performance.now() - 100)
+        const sent = typed.splice(0, 200)
+        const hex = sent.map(byte => byte.toString(16).padStart(2, "0")).join("")
+        const reply = await ask(`/run/${slices}/${shown}/${hex}`, 1).catch(() => null)
+        if (reply) take(reply)
+        else {
+          // If time went on, the request did arrive, and only its answer is lost.
+          const before = position
+          take(await ask(`/run/0/${shown}/`))
+          if (position === before) typed.unshift(...sent)
+        }
+        if (off) setPaused(true)
+      }
+    } catch { lost() }
+    busy = false
+    if (paused && wanted !== null) look()
+  }
+
+  function lost() {
+    $("status").textContent = "The emulator isn't running. Start it, then reload this page."
+    paused = true
+    pause.textContent = "Play"
+  }
+
+  clear()
+  keys.focus()
+  play()
+</script>
+</html>

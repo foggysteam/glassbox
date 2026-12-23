@@ -1,0 +1,43 @@
+-- What each loop keeps true.
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.history.crate.given use
+    tape-impl-Tape-forget_later-given, tape-impl-Tape-go_to-given, tape-impl-Tape-thin_out-given
+from Rattle.history.specs use Right, Snapshot, play, slice
+from Rattle.history.specs.Lemmas.Recording use FromHere
+from native.List use get_elem?, length, take
+from std.Option use some
+from std.Path use ◌≡◌
+
+abbrev pub tape-impl-Tape-go_to {𝓁} : tape-impl-Tape-go_to-given {𝓁, _}
+tape-impl-Tape-go_to = record {
+  loop-index = λ now. FromHere now.self.old.snapshots now.count now.from now.best;
+  loop-index-measure = λ now. length now.self.snapshots - now.index;
+  loop-self = λ now.
+      (now.self.old.start ≡ now.args.self.old.start)
+      × (now.self.old.keys ≡ now.args.self.old.keys)
+      × (now.self.old.position ≤ now.count)
+      × (now.self.old.state
+          ≡ play slice now.self.old.start (take now.self.old.position now.self.old.keys));
+  loop-self-measure = λ now. now.count - now.self.position;
+}
+
+abbrev pub tape-impl-Tape-forget_later {𝓁} : tape-impl-Tape-forget_later-given {𝓁, _}
+tape-impl-Tape-forget_later = record {
+  loop-index = λ now.
+      (i : ℕ) (it : Snapshot) → get_elem? now.self.old.snapshots i ≡ some it
+        → Right slice now.args.self.old.start now.args.self.old.keys it
+          × (i < now.index → it.machine.count ≤ now.args.self.old.position);
+  loop-index-measure = λ now. length now.self.snapshots - now.index;
+}
+
+abbrev pub tape-impl-Tape-thin_out {𝓁} : tape-impl-Tape-thin_out-given {𝓁, _}
+tape-impl-Tape-thin_out = record {
+  loop-index = λ now.
+      (i : ℕ) (it : Snapshot) → get_elem? now.self.old.snapshots i ≡ some it
+        → Right slice now.args.self.old.start now.args.self.old.keys it;
+  loop-index-measure = λ now. 16 - now.index;
+}

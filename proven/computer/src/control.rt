@@ -1,0 +1,122 @@
+//! The control registers
+
+use std::marker::Model;
+
+use crate::Devices;
+
+#[derive(Clone, Copy)]
+pub struct Control {
+    /// Machine mode, or else user mode
+    pub privileged: bool,
+    /// Whether machine mode lets itself be interrupted. User mode always does.
+    pub interruptible: bool,
+    /// What those two were before the latest trap
+    pub was_privileged: bool,
+    pub was_interruptible: bool,
+    /// Whether the timer may interrupt at all
+    pub timer_enabled: bool,
+    /// Where a trap goes
+    pub vector: u32,
+    pub scratch: u32,
+    /// The `pc` that a trap came from, why it came, and the address or the word that was to blame
+    pub resume: u32,
+    pub cause: u32,
+    pub detail: u32,
+    /// The address that `lr.w` reserved, or 0
+    pub reserved: u32,
+    /// How many instructions ran to their end
+    pub retired: u64,
+}
+
+impl Model for Control {
+    ghost Value = { specs.Control };
+    ghost Control = {
+        λ privileged interruptible was_privileged was_interruptible timer_enabled vector scratch resume cause detail reserved retired.
+            specs.control privileged interruptible was_privileged was_interruptible timer_enabled vector scratch resume cause detail reserved retired
+    };
+}
+
+impl Control {
+    pub fn new() -> Control {
+        Control {
+            privileged: true,
+            interruptible: false,
+            was_privileged: false,
+            was_interruptible: false,
+            timer_enabled: false,
+            vector: 0,
+            scratch: 0,
+            resume: 0,
+            cause: 0,
+            detail: 0,
+            reserved: 0,
+            retired: 0,
+        }
+    }
+
+    /// The value of the control register with this number, if there is one
+    pub fn value(&self, devices: &Devices, number: u32) -> Option<u32>
+        ensures { result ≡ specs.control_value self.now devices.now number }
+    {
+        let clock = devices.clock;
+        let value = match number {
+            0x300 => {
+                flag(self.interruptible, 8)
+                    + flag(self.was_interruptible, 128)
+                    + flag(self.was_privileged, 6144)
+            }
+            0x301 => 0x4010_1101,
+            0x304 => flag(self.timer_enabled, 128),
+            0x305 => self.vector,
+            0x340 => self.scratch,
+            0x341 => self.resume,
+            0x342 => self.cause,
+            0x343 => self.detail,
+            0x344 => flag(devices.deadline <= clock, 128),
+            0xb00 | 0xc00 | 0xc01 => (clock % 0x1_0000_0000) as u32,
+            0xb80 | 0xc80 | 0xc81 => (clock / 0x1_0000_0000) as u32,
+            0xb02 | 0xc02 => (self.retired % 0x1_0000_0000) as u32,
+            0xb82 | 0xc82 => (self.retired / 0x1_0000_0000) as u32,
+            0x7a0..=0x7a2 | 0x306 | 0x30a | 0x310 | 0x31a | 0x320 => 0,
+            _ => {
+                if number < 0xf11 || number > 0xf15 {
+                    return None;
+                }
+                0
+            }
+        };
+        Some(value)
+    }
+
+    /// Writes it. A register that can't change ignores that.
+    pub fn write(&mut self, number: u32, value: u32)
+        ensures { self.new ≡ specs.control_written self.old number value }
+    {
+        match number {
+            0x300 => {
+                self.interruptible = value / 8 % 2 == 1;
+                self.was_interruptible = value / 128 % 2 == 1;
+                self.was_privileged = value / 2048 % 4 == 3;
+            }
+            0x304 => self.timer_enabled = value / 128 % 2 == 1,
+            0x305 => self.vector = value - value % 4,
+            0x340 => self.scratch = value,
+            0x341 => self.resume = value - value % 4,
+            0x342 => self.cause = value,
+            0x343 => self.detail = value,
+            0xb02 => {
+                self.retired = self.retired / 0x1_0000_0000 * 0x1_0000_0000 + u64::from(value);
+            }
+            0xb82 => {
+                self.retired = u64::from(value) * 0x1_0000_0000 + self.retired % 0x1_0000_0000;
+            }
+            _ => {}
+        }
+    }
+}
+
+fn flag(it: bool, place: u32) -> u32
+    ensures { result ≡ specs.flag it place }
+{
+    if it { place } else { 0 }
+}

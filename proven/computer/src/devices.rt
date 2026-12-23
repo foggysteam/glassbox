@@ -1,0 +1,137 @@
+//! A serial port, a timer, and a switch
+
+use std::marker::Model;
+
+ghost { use Rattle.rulebook.specs.Rulebook as book };
+
+#[derive(Clone, Drop)]
+pub struct Devices {
+    /// How many ticks there were
+    pub clock: u64,
+    /// The timer goes off when the clock gets here.
+    pub deadline: u64,
+    /// The serial port's registers that remember anything
+    pub line_control: u8,
+    pub enabled: u8,
+    /// What was typed and not read yet, and all that was ever written to the serial port
+    pub typed: Vec<u8>,
+    pub shown: Vec<u8>,
+}
+
+impl Model for Devices {
+    ghost Value = { specs.Devices };
+    ghost Devices = { λ clock deadline line_control enabled typed shown. specs.devices clock deadline line_control enabled typed shown };
+}
+
+const SERIAL: u32 = 0x1000_0000;
+const SWITCH: u32 = 0x10_0000;
+
+impl Devices {
+    pub fn new() -> Devices {
+        Devices {
+            clock: 0,
+            deadline: u64::MAX,
+            line_control: 0,
+            enabled: 0,
+            typed: Vec::new(),
+            shown: Vec::new(),
+        }
+    }
+
+    /// What a load of one byte gives, if there is a device. A typed byte is taken by reading it.
+    pub fn load_byte(&mut self, address: u32) -> Option<u32>
+        ensures value { result ≡ specs.device_value self.old book.Byte address }
+        ensures after { result ≡ None ⊎ self.new ≡ specs.after_load self.old address }
+        ensures small { (it : ℕ) → result ≡ Some it → it < 256 }
+        ensures none { result ≡ None → self.new ≡ self.old }
+    {
+        if address < SERIAL || address >= SERIAL + 8 {
+            return None;
+        }
+        let value = match address - SERIAL {
+            0 => {
+                if self.line_control >= 128 || self.typed.len() == 0 {
+                    0
+                } else {
+                    u32::from(self.typed.remove(0))
+                }
+            }
+            1 => if self.line_control >= 128 { 0 } else { u32::from(self.enabled) },
+            2 => {
+                if self.typed.len() > 0 && self.enabled % 2 == 1 {
+                    4
+                } else if self.enabled / 2 % 2 == 1 {
+                    2
+                } else {
+                    1
+                }
+            }
+            3 => u32::from(self.line_control),
+            5 => if self.typed.len() == 0 { 96 } else { 97 },
+            6 => 176,
+            _ => 0,
+        };
+        Some(value)
+    }
+
+    /// What a load of a word gives, if there is a device
+    pub fn load_word(&self, address: u32) -> Option<u32>
+        ensures { result ≡ specs.device_value self.now book.Word address }
+    {
+        match address {
+            0x0200_4000 => Some((self.deadline % 0x1_0000_0000) as u32),
+            0x0200_4004 => Some((self.deadline / 0x1_0000_0000) as u32),
+            0x0200_bff8 => Some((self.clock % 0x1_0000_0000) as u32),
+            0x0200_bffc => Some((self.clock / 0x1_0000_0000) as u32),
+            0x0200_0000 | 0x10_0000 => Some(0),
+            _ => None,
+        }
+    }
+
+    /// Stores to a device.
+    pub fn store(&mut self, address: u32, value: u32)
+        ensures { self.new ≡ specs.after_store self.old address value }
+    {
+        match address {
+            0x1000_0000 => {
+                if self.line_control < 128 {
+                    self.shown.push((value % 0x100) as u8);
+                }
+            }
+            0x1000_0001 => {
+                if self.line_control < 128 {
+                    self.enabled = (value % 0x10) as u8;
+                }
+            }
+            0x1000_0003 => self.line_control = (value % 0x100) as u8,
+            0x0200_4000 => {
+                self.deadline = self.deadline / 0x1_0000_0000 * 0x1_0000_0000 + u64::from(value);
+            }
+            0x0200_4004 => {
+                self.deadline = u64::from(value) * 0x1_0000_0000 + self.deadline % 0x1_0000_0000;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Whether there is a device for a store of this many bytes
+pub fn is_device(length: usize, address: u32) -> bool
+    ensures { result ≡ specs.is_device_of length address }
+{
+    match length {
+        1 => address >= SERIAL && address < SERIAL + 8,
+        4 => match address {
+            0x0200_4000 | 0x0200_4004 | 0x0200_bff8 | 0x0200_bffc | 0x0200_0000 | 0x10_0000 => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Whether this store switches the computer off
+pub fn turns_off(address: u32, value: u32) -> bool
+    ensures { result ≡ specs.turns_off address value }
+{
+    address == SWITCH && (value == 0x5555 || value == 0x7777)
+}

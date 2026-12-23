@@ -1,0 +1,94 @@
+//! Reads the little of HTTP that the page uses. The text is not trusted, and can't cause a panic.
+
+#[derive(Drop)]
+pub enum Request {
+    Page,
+    /// Go on for this many slices, while this is typed. The page has the terminal's text up to `from`.
+    Run { slices: u32, from: u32, typed: Vec<u8> },
+    /// Go to the moment after this many slices.
+    Go { slices: u32 },
+    Unknown,
+}
+
+/// Whether the text has the empty line that ends a request.
+#[never_panics]
+pub fn is_whole(text: &[u8]) -> bool {
+    let mut rest = text;
+    while let [first, tail @ ..] = rest {
+        if *first == b'\r' && tail.starts_with(b"\n\r\n") {
+            return true;
+        }
+        rest = tail;
+    }
+    false
+}
+
+/// The page asks for `/`, `/go/SLICES` or `/run/SLICES/FROM/TYPED`, where what is typed has two hex
+/// digits for each byte.
+#[never_panics]
+pub fn parse(text: &[u8]) -> Request {
+    if text.starts_with(b"GET / ") {
+        return Request::Page;
+    }
+    if text.starts_with(b"GET /go/") {
+        if let Some(rest) = text.get(8..) {
+            if let Some((slices, _)) = number(rest, b' ') {
+                return Request::Go { slices };
+            }
+        }
+    }
+    if text.starts_with(b"GET /run/") {
+        if let Some(rest) = text.get(9..) {
+            if let Some((slices, rest)) = number(rest, b'/') {
+                if let Some((from, rest)) = number(rest, b'/') {
+                    return Request::Run { slices, from, typed: bytes(rest) };
+                }
+            }
+        }
+    }
+    Request::Unknown
+}
+
+/// The number of up to 9 digits that the text starts with, and what comes after its `end`
+#[never_panics]
+fn number(text: &[u8], end: u8) -> Option<(u32, &[u8])> {
+    let mut value: u32 = 0;
+    let mut rest = text;
+    while let [first, tail @ ..] = rest {
+        let byte = *first;
+        if byte == end {
+            return Some((value, tail));
+        }
+        // The limit on `value` keeps the sum from overflowing.
+        if byte < b'0' || byte > b'9' || value >= 100_000_000 {
+            return None;
+        }
+        value = value * 10 + u32::from(byte - b'0');
+        rest = tail;
+    }
+    None
+}
+
+/// The bytes that the text starts with, up to the first thing that isn't one
+#[never_panics]
+fn bytes(text: &[u8]) -> Vec<u8> {
+    let mut all = Vec::new();
+    let mut rest = text;
+    while let [high, low, tail @ ..] = rest {
+        let (Some(high), Some(low)) = (digit(*high), digit(*low)) else { return all };
+        all.push(high * 16 + low);
+        rest = tail;
+    }
+    all
+}
+
+#[never_panics]
+fn digit(byte: u8) -> Option<u8>
+    ensures { (it : ℕ) → result ≡ Some it → it < 16 }
+{
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    }
+}

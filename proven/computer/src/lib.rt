@@ -1,0 +1,63 @@
+//! A whole computer, which can run an operating system: the machine, with control registers, traps,
+//! a timer and a serial port around it. The claim is the contract of `Computer::run`: it does
+//! exactly what that many ticks of `specs/Rules.antt` do.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod boot;
+mod control;
+mod devices;
+mod run;
+
+use std::marker::Model;
+
+use rulebook::State;
+
+pub use boot::boot;
+pub use control::Control;
+pub use devices::Devices;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Power {
+    Running,
+    /// Until the timer goes off
+    Asleep,
+    Off,
+}
+
+impl Model for Power {
+    ghost Value = { specs.Power };
+    ghost Running = { specs.Running };
+    ghost Asleep = { specs.Asleep };
+    ghost Off = { specs.Off };
+}
+
+#[derive(Clone, Drop)]
+pub struct Computer {
+    pub machine: State,
+    pub control: Control,
+    pub devices: Devices,
+    pub power: Power,
+}
+
+impl Model for Computer {
+    ghost Value = { specs.Computer };
+    ghost Computer = { λ machine control devices power. specs.computer machine control devices power };
+}
+
+impl Computer {
+    /// A computer that was just switched on
+    pub fn new(machine: State) -> Computer
+        ensures { result.machine ≡ machine }
+    {
+        Computer { machine, control: Control::new(), devices: Devices::new(), power: Power::Running }
+    }
+
+    /// Someone types.
+    pub fn type_in(&mut self, keys: &[u8])
+        ensures { self.new ≡ specs.type_in self.old keys.now }
+    {
+        self.devices.typed.extend_from_slice(keys);
+    }
+}

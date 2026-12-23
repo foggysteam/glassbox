@@ -1,0 +1,66 @@
+-- RAM never changes its size, so a snapshot can be compared with the start page by page.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.computer.specs use
+    Computer, Running, atomic, control_access, handled, run_one, special, tick, ticks, type_in
+from Rattle.history.specs use moment, play
+from Rattle.rulebook.specs.Lemmas.Keeps use step_keeps
+from Rattle.rulebook.specs.Rulebook use
+    BadFetch, BadJump, BadLoad, BadStore, BadWord, CalledHost, Continue, Fault, Faulted,
+    HitBreakpoint, Outcome, Word, step, with_value
+from native.Bool use ltb
+from native.List use length, length-set
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+-- That two computers have as much RAM
+abbrev pub AsMuch : (before after : Computer) → Type 0
+AsMuch before after = length after.machine.ram ≡ length before.machine.ram
+
+stored : (ram : List ℕ) (at value : ℕ) → length (with_value ram at Word value) ≡ length ram
+stored ram at value = length-set _ _ _ ∙ length-set _ _ _ ∙ length-set _ _ _ ∙ length-set _ _ _
+
+atomic_keeps : (c : Computer) (word : ℕ) → AsMuch c (atomic c word)
+atomic_keeps c word = grind (stored c.machine.ram)
+
+control_keeps : (c : Computer) (word : ℕ) → AsMuch c (control_access c word)
+control_keeps c word = grind_qf
+
+special_keeps : (c : Computer) (word : ℕ) → AsMuch c (special c word)
+special_keeps c word = grind_qf (atomic_keeps c word, control_keeps c word)
+
+handled_keeps : (c : Computer) (fault : Fault) → AsMuch c (handled c fault)
+handled_keeps c (BadFetch address) = refl
+handled_keeps c (BadWord word) = special_keeps c word
+handled_keeps c (BadJump target) = refl
+handled_keeps c (BadLoad address) = grind_qf
+handled_keeps c (BadStore address) = grind_qf
+
+run_keeps : (c : Computer) → AsMuch c (run_one c)
+run_keeps c = by_outcome (step c.machine).1 refl
+  where
+    by_outcome : (it : Outcome) → (step c.machine).1 ≡ it → AsMuch c (run_one c)
+    by_outcome Continue is = grind_qf (is, (step_keeps c.machine).ram)
+    by_outcome CalledHost is = grind_qf (is)
+    by_outcome HitBreakpoint is = grind_qf (is)
+    by_outcome (Faulted fault) is = grind_qf (is, handled_keeps c fault)
+
+tick_keeps : (c : Computer) → AsMuch c (tick c)
+tick_keeps c = grind_qf (run_keeps c, run_keeps (record c { power = Running }))
+
+ticks_keep : (count : ℕ) (c : Computer) → AsMuch c (ticks count c)
+ticks_keep zero c = refl
+ticks_keep (suc count) c = ticks_keep count (tick c) ∙ tick_keeps c
+
+pub moment_keeps : (slice : ℕ) (c : Computer) (key : ℕ) → AsMuch c (moment slice c key)
+moment_keeps slice c key = by_case (ltb key 256)
+  where
+    by_case : (typed : Bool) → AsMuch c (ticks slice (cond typed (type_in c (key ∷ [])) c))
+    by_case true = ticks_keep slice (type_in c (key ∷ []))
+    by_case false = ticks_keep slice c
+
+pub play_keeps : (slice : ℕ) (c : Computer) (keys : List ℕ) → AsMuch c (play slice c keys)
+play_keeps _ c [] = refl
+play_keeps slice c (key ∷ rest) =
+    play_keeps slice (moment slice c key) rest ∙ moment_keeps slice c key

@@ -294,7 +294,7 @@ fn read_half(ram: &[u8], at: usize) -> u16
     u16::from_le_bytes([ram[at], ram[at + 1]])
 }
 
-fn read_word(ram: &[u8], at: usize) -> u32
+pub fn read_word(ram: &[u8], at: usize) -> u32
     requires { at + 4 ≤ length ram.now }
     ensures { result ≡ book.value_at ram.now at book.Word }
 {

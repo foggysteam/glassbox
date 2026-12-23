@@ -1,0 +1,49 @@
+//! A computer at one moment. Of its RAM, only the pages that differ from the start are kept.
+
+use std::marker::Model;
+
+use computer::{Computer, Control, Devices, Power};
+use rewind::snapshot::{self, Snapshot as MachineSnapshot};
+
+ghost { from native.List use length };
+ghost { use Rattle.rewind.specs as film };
+
+#[derive(Drop)]
+pub struct Snapshot {
+    pub machine: MachineSnapshot,
+    pub control: Control,
+    pub devices: Devices,
+    pub power: Power,
+}
+
+impl Model for Snapshot {
+    ghost Value = { specs.Snapshot };
+    ghost Snapshot = { λ machine control devices power. specs.snapshot machine control devices power };
+}
+
+/// Takes a snapshot of `now`, after `count` slices.
+pub fn take(start: &Computer, now: &Computer, count: usize) -> Snapshot
+    requires { length start.now.machine.ram ≡ length now.now.machine.ram }
+    ensures counted { result.machine.count ≡ count }
+    ensures right { specs.restored result start.now ≡ now.now }
+{
+    Snapshot {
+        machine: snapshot::take(&start.machine, &now.machine, count),
+        control: now.control,
+        devices: now.devices.clone(),
+        power: now.power,
+    }
+}
+
+/// Gives back the computer that the snapshot was taken of.
+pub fn restore(it: &Snapshot, start: &Computer) -> Computer
+    requires { length (film.restored_ram it.now.machine.pages start.now.machine.ram) ≡ length start.now.machine.ram }
+    ensures { result ≡ specs.restored it.now start.now }
+{
+    Computer {
+        machine: snapshot::restore(&it.machine, &start.machine),
+        control: it.control,
+        devices: it.devices.clone(),
+        power: it.power,
+    }
+}

@@ -78,9 +78,22 @@
   addEventListener("keyup", event => { down &= ~(bits[event.code] ?? 0) })
   addEventListener("blur", () => { down = 0 })
 
+  // A request can get lost on its way. Only an emulator that stays silent has stopped. If just the
+  // answer is lost, asking again moves the game one more picture on, which is too short to notice.
+  async function ask(path, tries = 10) {
+    try {
+      const reply = await fetch(path)
+      return { ok: reply.ok, picture: reply.headers.get("Picture"), body: await reply.arrayBuffer() }
+    } catch (error) {
+      if (tries === 1) throw error
+      await new Promise(done => setTimeout(done, 200))
+      return ask(path, tries - 1)
+    }
+  }
+
   async function restart() {
     try {
-      await fetch("/restart")
+      await ask("/restart")
     } catch {
       status.textContent = "The emulator isn't running."
       return
@@ -98,15 +111,14 @@
 
   // Draws the picture of an answer, and gives how many of them there are in a second. If the game
   // has none, it says why and gives nothing.
-  async function draw(reply) {
-    if (!reply.ok) {
-      const reason = await reply.text()
+  function draw({ ok, picture, body }) {
+    if (!ok) {
+      const reason = new TextDecoder().decode(body)
       status.textContent = `Stopped: ${reason}. Drag the bar to go back, or press R to restart.`
       return
     }
-    const pixels = new Uint8ClampedArray(await reply.arrayBuffer())
-    const [width, height, rate, position, total] =
-      reply.headers.get("Picture").split(" ").map(Number)
+    const pixels = new Uint8ClampedArray(body)
+    const [width, height, rate, position, total] = picture.split(" ").map(Number)
     if (canvas.width !== width || canvas.height !== height) {
       canvas.width = width
       canvas.height = height
@@ -132,9 +144,9 @@
     try {
       while (paused && wanted > 0) {
         const count = wanted
-        const reply = await fetch("/go?to=" + count)
+        const reply = await ask("/go?to=" + count)
         if (wanted === count) wanted = 0
-        await draw(reply)
+        draw(reply)
       }
     } catch {
       status.textContent = "The emulator isn't running. Start it, then press R."
@@ -152,7 +164,7 @@
       while (!paused) {
         const sent = down | tapped
         tapped = 0
-        const rate = await draw(await fetch("/frame?keys=" + sent))
+        const rate = draw(await ask("/frame?keys=" + sent))
         if (rate === undefined) {
           setPaused(true)
           break

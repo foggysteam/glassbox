@@ -1,0 +1,15 @@
+//! Goes back in time with a whole computer. The claim is that going back is exact: the computer has
+//! the same registers, RAM, control registers and devices as it had the first time, and so the same
+//! text on its terminal.
+//!
+//! Time comes in slices of a fixed number of ticks, and what is typed arrives only between them. So
+//! the computer at the start and what was typed before each slice say everything, and any moment can
+//! be played again. Snapshots only save time.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod snapshot;
+mod tape;
+
+pub use tape::{NOTHING, SLICE, Tape, play_slice};

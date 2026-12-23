@@ -1,0 +1,148 @@
+-- What the recording keeps true when it grows, shrinks, or goes back.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.computer.specs use Computer
+from Rattle.history.specs use Right, Snapshot, moment, play, restored
+from Rattle.history.specs.Lemmas.Replay use
+    play-append, play-next, right_after_less, right_after_more
+from Rattle.history.specs.Lemmas.Sizes use play_keeps
+from Rattle.rewind.specs use restored_ram
+from Rattle.rewind.specs.Lemmas.Recording use all_of
+from native.List use
+    drop, get_elem?, get_or, length, length-append, length-take_of_le, take
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The invariant of a `Tape`
+pub record Sound_tape (slice : ℕ) (start : Computer) (keys : List ℕ) (snapshots : List Snapshot)
+    (position : ℕ) (state : Computer) : Type 0 where
+  pub within : position ≤ length keys
+  pub played : state ≡ play slice start (take position keys)
+  pub right : (i : ℕ) (it : Snapshot) → get_elem? snapshots i ≡ some it → Right slice start keys it
+
+-- One slice more, at the end
+pub grows : (slice : ℕ) (start : Computer) (keys : List ℕ) (snapshots : List Snapshot)
+    (position : ℕ) (state : Computer) (key : ℕ)
+    → Sound_tape slice start keys snapshots position state → length keys ≤ position
+    → Sound_tape slice start (keys ++ (key ∷ [])) snapshots (position + 1) (moment slice state key)
+grows slice start keys snapshots position state key sound full = record {
+  within = omega (length-append keys (key ∷ []), sound.within);
+  played =
+    ap (λ m. (moment slice m key)) (sound.played ∙ ap (play slice start) (all_of keys position full))
+      ∙ sym (play-append slice start keys (key ∷ []))
+      ∙ ap (play slice start) (sym (all_of (keys ++ (key ∷ [])) (position + 1)
+          (omega (length-append keys (key ∷ []), full))));
+  right = λ i it is. right_after_more slice start keys (key ∷ []) it (sound.right i it is);
+}
+
+last_or_before : (snapshots : List Snapshot) (new : Snapshot) (i : ℕ) (it : Snapshot)
+    → get_elem? (snapshots ++ (new ∷ [])) i ≡ some it
+    → (get_elem? snapshots i ≡ some it) ⊎ (new ≡ it)
+last_or_before [] new zero it is = inr (grind_qf (is))
+last_or_before [] new (suc i) it never = absurd grind_qf
+last_or_before (x ∷ xs) new zero it is = inl is
+last_or_before (x ∷ xs) new (suc i) it is = last_or_before xs new i it is
+
+-- One snapshot more, at the end
+pub snaps : (slice : ℕ) (start : Computer) (keys : List ℕ) (snapshots : List Snapshot)
+    (position : ℕ) (state : Computer) (new : Snapshot)
+    → Sound_tape slice start keys snapshots position state → Right slice start keys new
+    → Sound_tape slice start keys (snapshots ++ (new ∷ [])) position state
+snaps slice start keys snapshots position state new sound right = record {
+  within = sound.within;
+  played = sound.played;
+  right = λ i it is.
+    elim (last_or_before snapshots new i it is) as (λ _. Right slice start keys it) [
+      | inl old ↦ sound.right i it old
+      | inr same ↦ subst (Right slice start keys) same right
+    ];
+}
+
+-- The future is forgotten, with the snapshots of it.
+pub forgets : (slice : ℕ) (start : Computer) (keys : List ℕ) (kept : List Snapshot)
+    (position : ℕ) (state : Computer)
+    → position ≤ length keys → state ≡ play slice start (take position keys)
+    → ((i : ℕ) (it : Snapshot) → get_elem? kept i ≡ some it
+        → Right slice start keys it × it.machine.count ≤ position)
+    → Sound_tape slice start (take position keys) kept position state
+forgets slice start keys kept position state within played right = record {
+  within = omega (length-take_of_le position keys within);
+  played = played ∙ ap (play slice start) (sym (same_twice keys position));
+  right = λ i it is.
+    right_after_less slice start keys position it within (right i it is).1 (right i it is).0;
+}
+  where
+    same_twice : (xs : List ℕ) (count : ℕ) → take count (take count xs) ≡ take count xs
+    same_twice [] zero = refl
+    same_twice [] (suc _) = refl
+    same_twice (x ∷ xs) zero = refl
+    same_twice (x ∷ xs) (suc count) = ap (λ rest. x ∷ rest) (same_twice xs count)
+
+pub inside : (xs : List Snapshot) (i : ℕ) (it : Snapshot) → get_elem? xs i ≡ some it
+    → i < length xs
+inside [] i it never = absurd grind_qf
+inside (x ∷ xs) zero it is = omega
+inside (x ∷ xs) (suc i) it is = omega (inside xs i it is)
+
+-- What a list has after one item is removed, it had before.
+gone : (xs : List Snapshot) (at i : ℕ) (it : Snapshot)
+    → get_elem? (take at xs ++ drop (suc at) xs) i ≡ some it
+    → ((i < at) × (get_elem? xs i ≡ some it)) ⊎ ((at ≤ i) × (get_elem? xs (suc i) ≡ some it))
+gone [] zero i it never = absurd grind_qf
+gone [] (suc at) i it never = absurd grind_qf
+gone (x ∷ xs) zero i it is = inr (omega, is)
+gone (x ∷ xs) (suc at) zero it is = inl (omega, is)
+gone (x ∷ xs) (suc at) (suc i) it is =
+    elim (gone xs at i it is) as (λ _.
+      ((suc i < suc at) × (get_elem? xs i ≡ some it))
+        ⊎ ((suc at ≤ suc i) × (get_elem? xs (suc i) ≡ some it))) [
+      | inl (before, same) ↦ inl (omega (before), same)
+      | inr (after, same) ↦ inr (omega (after), same)
+    ]
+
+pub removed : (xs : List Snapshot) (at i : ℕ) (it : Snapshot)
+    → get_elem? (take at xs ++ drop (at + 1) xs) i ≡ some it
+    → ((i < at) × (get_elem? xs i ≡ some it)) ⊎ ((at ≤ i) × (get_elem? xs (i + 1) ≡ some it))
+removed xs at i it is = grind (gone xs at i it, is)
+
+-- Every state of the computer has as much RAM as the first.
+pub same_size : (slice : ℕ) (start state : Computer) (keys : List ℕ)
+    → state ≡ play slice start keys → length start.machine.ram ≡ length state.machine.ram
+same_size slice start state keys played =
+    sym (ap (λ c. length c.machine.ram) played ∙ play_keeps slice start keys)
+
+pub restored_size : (slice : ℕ) (start : Computer) (keys : List ℕ) (it : Snapshot)
+    → Right slice start keys it
+    → length (restored_ram it.machine.pages start.machine.ram) ≡ length start.machine.ram
+restored_size slice start keys it (_, same) =
+    ap (λ c. length c.machine.ram) same ∙ play_keeps slice start (take it.machine.count keys)
+
+-- One step of the replay
+pub replays : (slice : ℕ) (start state after : Computer) (keys : List ℕ) (position key : ℕ)
+    → position < length keys → state ≡ play slice start (take position keys)
+    → get_elem? keys position ≡ some key → after ≡ moment slice state key
+    → after ≡ play slice start (take (position + 1) keys)
+replays slice start state after keys position key short played is moved =
+    moved ∙ ap (λ c. moment slice c key) played
+      ∙ ap (moment slice (play slice start (take position keys))) (found keys position key is)
+      ∙ sym (play-next slice start keys position short)
+  where
+    found : (xs : List ℕ) (i x : ℕ) → get_elem? xs i ≡ some x → x ≡ get_or xs i 0
+    found [] i x never = absurd grind_qf
+    found (y ∷ ys) zero x is = grind_qf (is)
+    found (y ∷ ys) (suc i) x is = found ys i x is
+
+-- What the search for a snapshot has found so far: none, which means the start, or one that isn't
+-- after the moment.
+abbrev pub FromHere : (snapshots : List Snapshot) (count from : ℕ) (best : Option ℕ) → Type 0
+FromHere snapshots count from none = from ≡ 0
+FromHere snapshots count from (some i) =
+    (from ≤ count) × ((it : Snapshot) → get_elem? snapshots i ≡ some it → it.machine.count ≡ from)
+      × i < length snapshots
+
+pub taken_right : (slice : ℕ) (start now : Computer) (keys : List ℕ) (it : Snapshot)
+    → it.machine.count ≤ length keys → now ≡ play slice start (take it.machine.count keys)
+    → restored it start ≡ now → Right slice start keys it
+taken_right slice start now keys it within played same = (within, same ∙ played)

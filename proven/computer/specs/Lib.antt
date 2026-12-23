@@ -1,0 +1,60 @@
+-- What `computer` claims, in the terms of its rulebook.
+
+pub mod Rules
+pub from Rules use *
+pub mod Fields
+pub from Fields use Power-fields
+pub mod Lemmas
+pub from Lemmas.Leaps use Quiet
+
+from Prim.Native.Nat use ℕ, ◌-◌
+from Rattle.rulebook.specs.Rulebook use
+    Byte, Fault, Faulted, Machine, Word, in_ram, ram_start, step, value_at
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- How Rattle's structs become the rulebook's records
+abbrev pub control : (privileged interruptible was_privileged was_interruptible timer_enabled : Bool)
+    (vector scratch resume cause detail reserved retired : ℕ) → Control
+control privileged interruptible was_privileged was_interruptible timer_enabled
+    vector scratch resume cause detail reserved retired = record {
+  privileged = privileged; interruptible = interruptible; was_privileged = was_privileged;
+  was_interruptible = was_interruptible; timer_enabled = timer_enabled; vector = vector;
+  scratch = scratch; resume = resume; cause = cause; detail = detail; reserved = reserved;
+  retired = retired
+}
+
+abbrev pub devices : (clock deadline line_control enabled : ℕ) (typed shown : List ℕ) → Devices
+devices clock deadline line_control enabled typed shown = record {
+  clock = clock; deadline = deadline; line_control = line_control; enabled = enabled;
+  typed = typed; shown = shown
+}
+
+abbrev pub computer : Machine → Control → Devices → Power → Computer
+computer machine control devices power = record {
+  machine = machine; control = control; devices = devices; power = power
+}
+
+-- A word of RAM, if all of it is there
+abbrev pub word_at : (ram : List ℕ) (address : ℕ) → Option ℕ
+word_at ram address = cond (in_ram ram address 4) (some (value_at ram (address - ram_start) Word)) none
+
+-- That the machine stopped at this fault
+abbrev pub Stopped : Machine → Fault → Type 0
+Stopped m fault = step m ≡ (m, Faulted fault)
+
+abbrev pub Fetched : Machine → Type 0
+Fetched m = in_ram m.ram m.pc 4 ≡ true
+
+-- The same as `is_device`, for a number of bytes, where 0 stands for a store that is no instruction
+abbrev pub is_device_of : (length address : ℕ) → Bool
+is_device_of length address =
+    cond (eqb length 1) (is_device Byte address) (cond (eqb length 4) (is_device Word address) false)
+
+abbrev pub is_atomic : (operation : ℕ) → Bool
+is_atomic it =
+    (((((((eqb it 0 || eqb it 1) || eqb it 4) || eqb it 8) || eqb it 12) || eqb it 16) || eqb it 20)
+      || eqb it 24) || eqb it 28

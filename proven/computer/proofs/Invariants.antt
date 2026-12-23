@@ -1,0 +1,25 @@
+-- What the loop keeps true.
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.computer.crate.given use run-impl-Computer-run-given, run-stride-given
+from Prim.Native.Nat use ◌-◌, ◌≤◌
+from Rattle.computer.specs use ticks
+from Rattle.translator.specs use steps
+from std.Option use some
+from std.Path use ◌≡◌
+
+-- The ticks that are left lead to where all of them would have.
+abbrev pub run-impl-Computer-run {𝓁} : run-impl-Computer-run-given {𝓁, _}
+run-impl-Computer-run = record {
+  loop-left = λ now. ticks now.left now.self.old ≡ ticks now.args.count now.args.self.old;
+  loop-left-measure = λ now. now.left;
+}
+
+abbrev pub run-stride {𝓁} : run-stride-given {𝓁, _}
+run-stride = record {
+  loop-ran = λ now.
+      (now.ran ≤ now.most) × (steps now.ran now.args.machine.old ≡ some now.machine.old);
+  loop-ran-measure = λ now. now.most - now.ran;
+}

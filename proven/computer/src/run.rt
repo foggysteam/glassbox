@@ -1,0 +1,383 @@
+//! Running the computer
+
+use rulebook::{Fault, Outcome, RAM_START, State};
+
+use crate::devices::{is_device, turns_off};
+use crate::{Computer, Power};
+
+ghost { use Rattle.rulebook.specs.Rulebook as book };
+ghost { use Rattle.translator.specs as block };
+ghost { from native.List use get_or, length };
+
+/// Why a trap came. The timer's has the highest bit, as it is no fault of the program.
+const FETCH: u32 = 1;
+const ILLEGAL: u32 = 2;
+const BREAKPOINT: u32 = 3;
+const LOAD: u32 = 5;
+const STORE: u32 = 7;
+const USER_CALL: u32 = 8;
+const MACHINE_CALL: u32 = 11;
+const TIMER: u32 = 0x8000_0007;
+
+/// Runs the machine until it needs the computer around it, or for this many instructions, and says
+/// how many it ran.
+fn stride(machine: &mut State, most: u64) -> u64
+    ensures runs { block.steps result machine.old ≡ Some machine.new }
+    ensures short { result ≤ most }
+{
+    let mut ran = 0;
+    while ran < most {
+        let pc = machine.pc;
+        match machine::step(machine) {
+            Outcome::Continue => {}
+            Outcome::SystemCall | Outcome::Breakpoint => {
+                machine.pc = pc;
+                return ran;
+            }
+            Outcome::Fault(_) => return ran,
+        }
+        ran += 1;
+    }
+    ran
+}
+
+impl Computer {
+    /// This many ticks, by the fastest way there is
+    pub fn run(&mut self, count: u64)
+        ensures { self.new ≡ specs.ticks count self.old }
+    {
+        let mut left = count;
+        while left > 0 {
+            if self.power == Power::Off {
+                return;
+            }
+            let quiet = self.quiet(left);
+            if self.power == Power::Asleep && quiet > 0 {
+                self.devices.clock = self.devices.clock.wrapping_add(quiet);
+                left -= quiet;
+                continue;
+            }
+            let held = self.control.privileged && !self.control.interruptible;
+            let calm = if held { left } else { quiet };
+            if self.power == Power::Running {
+                let ran = stride(&mut self.machine, calm);
+                if ran > 0 {
+                    self.devices.clock = self.devices.clock.wrapping_add(ran);
+                    self.control.retired = self.control.retired.wrapping_add(ran);
+                    left -= ran;
+                    continue;
+                }
+            }
+            self.tick();
+            left -= 1;
+        }
+    }
+
+    /// For how many ticks the timer has nothing to say, up to a limit
+    fn quiet(&self, limit: u64) -> u64
+        ensures short { result ≤ limit }
+        ensures quiet { result ≡ 0 ⊎ specs.Quiet result self.now }
+    {
+        if !self.control.timer_enabled {
+            return limit;
+        }
+        if self.devices.deadline <= self.devices.clock {
+            return 0;
+        }
+        let until = self.devices.deadline - self.devices.clock;
+        if until < limit { until } else { limit }
+    }
+
+    /// One instruction, or one moment asleep
+    pub fn tick(&mut self)
+        ensures { self.new ≡ specs.tick self.old }
+    {
+        if self.power == Power::Off {
+            return;
+        }
+        let due = self.due();
+        if due && (self.control.interruptible || !self.control.privileged) {
+            self.trap(TIMER, 0);
+        } else if self.power == Power::Running {
+            self.run_one();
+        } else if due {
+            self.power = Power::Running;
+            self.run_one();
+        }
+        self.devices.clock = self.devices.clock.wrapping_add(1);
+    }
+
+    /// Whether the timer has gone off, and is wanted
+    fn due(&self) -> bool
+        ensures { result ≡ specs.due self.now }
+    {
+        self.control.timer_enabled && self.devices.deadline <= self.devices.clock
+    }
+
+    fn run_one(&mut self)
+        requires { self.old.power ≡ specs.Running }
+        ensures { self.new ≡ specs.run_one self.old }
+    {
+        let pc = self.machine.pc;
+        match machine::step(&mut self.machine) {
+            Outcome::Continue => self.control.retired = self.control.retired.wrapping_add(1),
+            Outcome::SystemCall => {
+                self.machine.pc = pc;
+                let cause = if self.control.privileged { MACHINE_CALL } else { USER_CALL };
+                self.trap(cause, 0);
+            }
+            Outcome::Breakpoint => {
+                self.machine.pc = pc;
+                self.trap(BREAKPOINT, 0);
+            }
+            Outcome::Fault(fault) => self.handle(fault),
+        }
+    }
+
+    fn handle(&mut self, fault: Fault)
+        requires { self.old.power ≡ specs.Running }
+        requires stopped { specs.Stopped self.old.machine fault }
+        ensures { self.new ≡ specs.handled self.old fault }
+    {
+        match fault {
+            Fault::Fetch { address } => self.trap(FETCH, address),
+            Fault::Illegal { word } => self.special(word),
+            Fault::Jump { target } => self.trap(0, target),
+            Fault::Load { address } => self.from_device(address),
+            Fault::Store { address } => self.to_device(address),
+        }
+    }
+
+    fn trap(&mut self, cause: u32, detail: u32)
+        ensures { self.new ≡ specs.trap self.old cause detail }
+    {
+        self.control.was_privileged = self.control.privileged;
+        self.control.was_interruptible = self.control.interruptible;
+        self.control.privileged = true;
+        self.control.interruptible = false;
+        self.control.resume = self.machine.pc;
+        self.control.cause = cause;
+        self.control.detail = detail;
+        self.machine.pc = self.control.vector;
+        self.power = Power::Running;
+    }
+
+    /// Writes the result and moves on.
+    fn finish(&mut self, rd: u32, value: u32)
+        requires { rd < 32 }
+        ensures { self.new ≡ specs.done self.old rd value }
+    {
+        if rd != 0 {
+            self.machine.registers[rd as usize] = value;
+        }
+        self.machine.pc = self.machine.pc.wrapping_add(4);
+        self.control.retired = self.control.retired.wrapping_add(1);
+    }
+
+    /// The value of the register that 5 bits of the word name
+    fn read(&self, word: u32, low: u32) -> u32
+        requires { low < 32 }
+        ensures { result ≡ book.read self.now.machine (book.bits word low 5) }
+    {
+        machine::read(&self.machine.registers, word, low)
+    }
+
+    /// A word of RAM, if all of it is there
+    fn word_at(&self, address: u32) -> Option<u32>
+        ensures { result ≡ specs.word_at self.now.machine.ram address }
+    {
+        let at = address.wrapping_sub(RAM_START) as usize;
+        if !machine::fits(at, 4, self.machine.ram.len()) {
+            return None;
+        }
+        Some(machine::read_word(&self.machine.ram, at))
+    }
+
+    /// Runs a word that is not in RV32IM.
+    fn special(&mut self, word: u32)
+        requires { self.old.power ≡ specs.Running }
+        ensures { self.new ≡ specs.special self.old word }
+    {
+        if word % 128 == 0x2f {
+            return self.atomic(word);
+        }
+        if word % 128 != 0x73 {
+            return self.trap(ILLEGAL, word);
+        }
+        if word / 0x1000 % 4 != 0 {
+            return self.access_control(word);
+        }
+        if word == 0x3020_0073 && self.control.privileged {
+            self.control.privileged = self.control.was_privileged;
+            self.control.interruptible = self.control.was_interruptible;
+            self.control.was_privileged = false;
+            self.control.was_interruptible = true;
+            self.machine.pc = self.control.resume;
+            self.control.retired = self.control.retired.wrapping_add(1);
+            return;
+        }
+        if word == 0x1050_0073 {
+            self.finish(0, 0);
+            self.power = Power::Asleep;
+            return;
+        }
+        self.trap(ILLEGAL, word);
+    }
+
+    fn access_control(&mut self, word: u32)
+        requires { self.old.power ≡ specs.Running }
+        ensures { self.new ≡ specs.control_access self.old word }
+    {
+        let number = word >> 20;
+        let source = word / 0x8000 % 32;
+        let kind = word / 0x1000 % 4;
+        let operand = if word / 0x4000 % 2 == 1 { source } else { self.read(word, 15) };
+        let writes = kind == 1 || source != 0;
+        let Some(old) = self.control.value(&self.devices, number) else {
+            return self.trap(ILLEGAL, word);
+        };
+        if !self.control.privileged || writes && number >= 0xc00 {
+            return self.trap(ILLEGAL, word);
+        }
+        if writes {
+            let value = match kind {
+                1 => operand,
+                2 => old | operand,
+                _ => old & !operand,
+            };
+            self.control.write(number, value);
+        }
+        let retired = self.control.retired;
+        self.finish(word / 0x80 % 32, old);
+        if writes && (number == 0xb02 || number == 0xb82) {
+            self.control.retired = retired;
+        }
+    }
+
+    fn atomic(&mut self, word: u32)
+        requires { self.old.power ≡ specs.Running }
+        ensures { self.new ≡ specs.atomic self.old word }
+    {
+        let operation = word >> 27;
+        let rd = word / 0x80 % 32;
+        if word / 0x1000 % 8 != 2 {
+            return self.trap(ILLEGAL, word);
+        }
+        let address = self.read(word, 15);
+        let operand = self.read(word, 20);
+        let found = if address % 4 == 0 { self.word_at(address) } else { None };
+        if operation == 2 {
+            if word / 0x10_0000 % 32 != 0 {
+                return self.trap(ILLEGAL, word);
+            }
+            let Some(old) = found else { return self.trap(LOAD, address) };
+            self.control.reserved = address;
+            return self.finish(rd, old);
+        }
+        if operation == 3 {
+            if found.is_none() {
+                return self.trap(STORE, address);
+            }
+            let holds = self.control.reserved == address;
+            self.control.reserved = 0;
+            if !holds {
+                return self.finish(rd, 1);
+            }
+            self.store_word(address, operand);
+            return self.finish(rd, 0);
+        }
+        if !is_atomic(operation) {
+            return self.trap(ILLEGAL, word);
+        }
+        let Some(old) = found else { return self.trap(STORE, address) };
+        self.store_word(address, combine(operation, old, operand));
+        self.finish(rd, old);
+    }
+
+    fn store_word(&mut self, address: u32, value: u32)
+        requires { book.in_ram self.old.machine.ram address 4 ≡ true }
+        ensures { self.new ≡ specs.storing self.old address value }
+    {
+        let at = address.wrapping_sub(RAM_START) as usize;
+        self.machine.ram[at] = (value % 0x100) as u8;
+        self.machine.ram[at + 1] = ((value >> 8) % 0x100) as u8;
+        self.machine.ram[at + 2] = ((value >> 16) % 0x100) as u8;
+        self.machine.ram[at + 3] = ((value >> 24) % 0x100) as u8;
+    }
+
+    /// The instruction at `pc`, once the machine has run it as far as a load or a store
+    fn fetched(&self) -> u32
+        requires { specs.Fetched self.now.machine }
+        ensures { result ≡ specs.fetched self.now.machine }
+    {
+        match self.word_at(self.machine.pc) {
+            Some(word) => word,
+            None => 0,
+        }
+    }
+
+    fn from_device(&mut self, address: u32)
+        requires { self.old.power ≡ specs.Running }
+        requires fetched { specs.Fetched self.old.machine }
+        ensures { self.new ≡ specs.from_device self.old (specs.fetched self.old.machine) address }
+    {
+        let word = self.fetched();
+        let found = match word / 0x1000 % 8 {
+            0 | 4 => self.devices.load_byte(address),
+            2 => self.devices.load_word(address),
+            _ => None,
+        };
+        let Some(value) = found else { return self.trap(LOAD, address) };
+        let widened = if word / 0x1000 % 8 == 0 && value >= 128 { value + 0xffff_ff00 } else { value };
+        self.finish(word / 0x80 % 32, widened);
+    }
+
+    fn to_device(&mut self, address: u32)
+        requires { self.old.power ≡ specs.Running }
+        requires fetched { specs.Fetched self.old.machine }
+        ensures { self.new ≡ specs.to_device self.old (specs.fetched self.old.machine) address }
+    {
+        let word = self.fetched();
+        let length = match word / 0x1000 % 8 {
+            0 => 1,
+            2 => 4,
+            _ => 0,
+        };
+        if !is_device(length, address) {
+            return self.trap(STORE, address);
+        }
+        let value = self.read(word, 20);
+        self.devices.store(address, value);
+        self.finish(0, 0);
+        if turns_off(address, value) {
+            self.power = Power::Off;
+        }
+    }
+}
+
+fn is_atomic(operation: u32) -> bool
+    ensures { result ≡ specs.is_atomic operation }
+{
+    match operation {
+        0 | 1 | 4 | 8 | 12 | 16 | 20 | 24 | 28 => true,
+        _ => false,
+    }
+}
+
+fn combine(operation: u32, old: u32, operand: u32) -> u32
+    requires { specs.is_atomic operation ≡ true }
+    ensures { specs.amo_result operation old operand ≡ Some result }
+{
+    let less = old.cast_signed() < operand.cast_signed();
+    match operation {
+        0 => old.wrapping_add(operand),
+        1 => operand,
+        4 => old ^ operand,
+        8 => old | operand,
+        12 => old & operand,
+        16 => if less { old } else { operand },
+        20 => if less { operand } else { old },
+        24 => if old < operand { old } else { operand },
+        _ => if old < operand { operand } else { old },
+    }
+}

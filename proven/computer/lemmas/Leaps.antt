@@ -1,0 +1,184 @@
+-- Two short cuts that change nothing: to pass the time asleep all at once, and to run the machine by
+-- itself in place of that many ticks.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.computer.specs.Rules use
+    Asleep, Computer, Off, Running, due, interrupted, retire, tick, ticks, with_machine
+from Rattle.rulebook.specs.Rulebook use
+    CalledHost, Continue, Faulted, HitBreakpoint, Machine, Outcome, step
+from Rattle.translator.specs use steps
+from native.Nat use suc-add, zero-add
+from std.Bool use false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- The same computer, `count` ticks later
+abbrev pub after : (count : ℕ) → Computer → Computer
+after count c = record {
+  machine = c.machine;
+  control = c.control;
+  devices = record {
+    clock = (c.devices.clock + count) % 2 ^ 64;
+    deadline = c.devices.deadline;
+    line_control = c.devices.line_control;
+    enabled = c.devices.enabled;
+    typed = c.devices.typed;
+    shown = c.devices.shown;
+  };
+  power = c.power;
+}
+
+abbrev pub Clocks : Computer → Type 0
+Clocks c = (c.devices.clock < 2 ^ 64) × (c.devices.deadline < 2 ^ 64)
+
+-- That the timer has nothing to say for so long
+abbrev pub Quiet : (count : ℕ) → Computer → Type 0
+Quiet count c = (c.control.timer_enabled ≡ false) ⊎ (c.devices.clock + count ≤ c.devices.deadline)
+
+-- That nothing interrupts for so long, though the timer may wait to
+abbrev pub Calm : (count : ℕ) → Computer → Type 0
+Calm count c =
+    Quiet count c ⊎ ((c.control.privileged ≡ true) × (c.control.interruptible ≡ false))
+
+pub ticks-add : (a b : ℕ) (c : Computer) → ticks (a + b) c ≡ ticks b (ticks a c)
+ticks-add zero b c = ap (λ n. ticks n c) (zero-add b)
+ticks-add (suc a) b c = ap (λ n. ticks n c) (suc-add a b) ∙ ticks-add a b (tick c)
+
+pub ticks_off : (count : ℕ) (c : Computer) → c.power ≡ Off → ticks count c ≡ c
+ticks_off zero c _ = refl
+ticks_off (suc count) c is =
+    ap (ticks count) (unmoved c is) ∙ ticks_off count c is
+  where
+    unmoved : (c : Computer) → c.power ≡ Off → tick c ≡ c
+    unmoved c is = grind_qf (is)
+
+not_due : (count : ℕ) (c : Computer) → Quiet (suc count) c → due c ≡ false
+not_due count c quiet = grind_qf (quiet)
+
+after_none : (c : Computer) → Clocks c → after 0 c ≡ c
+after_none c small = grind_qf (small)
+
+one_more : (count : ℕ) (c : Computer) → after count (after 1 c) ≡ after (suc count) c
+one_more count c = ap (λ clock. record (after 1 c) { devices.clock = clock }) (omega)
+
+still_quiet : (count : ℕ) (c : Computer) → Clocks c → Quiet (suc count) c → Quiet count (after 1 c)
+still_quiet count c small (inl off) = inl off
+still_quiet count c small (inr early) = inr (omega (small, early))
+
+still_clocks : (c : Computer) → Clocks c → Clocks (after 1 c)
+still_clocks c small = (omega, small.1)
+
+-- **To sleep is to wait.**
+pub sleeps : (count : ℕ) (c : Computer) → c.power ≡ Asleep → Clocks c → Quiet count c
+    → ticks count c ≡ after count c
+sleeps zero c _ small _ = sym (after_none c small)
+sleeps (suc count) c is small quiet =
+    ap (ticks count) one
+      ∙ sleeps count (after 1 c) is (still_clocks c small) (still_quiet count c small quiet)
+      ∙ one_more count c
+  where
+    one : tick c ≡ after 1 c
+    one = grind_qf (is, not_due count c quiet)
+
+-- **To run the machine by itself is to tick.**
+pub leaps : (count : ℕ) (c : Computer) (to : Machine) → steps count c.machine ≡ some to
+    → c.power ≡ Running → Clocks c → c.control.retired < 2 ^ 64 → Calm count c
+    → ticks count c ≡ after count (retire count (with_machine c to))
+leaps zero c to ran is small counted _ = grind_qf (ran, small, counted)
+leaps (suc count) c to ran is small counted calm =
+    goes_on (step c.machine).1 refl ran
+      (λ went. leaps count next to went is (still_clocks c small) (omega) still_calm)
+  where
+    not_now : interrupted c ≡ false
+    not_now = elim calm [
+      | inl quiet ↦ grind_qf (not_due count c quiet)
+      | inr (machine_mode, held) ↦ grind_qf (machine_mode, held)
+    ]
+
+    next : Computer
+    next = after 1 (retire 1 (with_machine c (step c.machine).0))
+
+    still_calm : Calm count next
+    still_calm = elim calm [
+      | inl quiet ↦ inl (still_quiet count c small quiet)
+      | inr held ↦ inr held
+    ]
+
+    goes_on : (outcome : Outcome) → (step c.machine).1 ≡ outcome
+        → elim outcome as (λ _. Option Machine) [
+          | Continue ↦ steps count (step c.machine).0
+          | CalledHost ↦ none
+          | HitBreakpoint ↦ none
+          | Faulted _ ↦ none
+        ] ≡ some to
+        → (steps count (step c.machine).0 ≡ some to → ticks count next ≡ after count (retire count (with_machine next to)))
+        → ticks (suc count) c ≡ after (suc count) (retire (suc count) (with_machine c to))
+    goes_on Continue went ran rest =
+        let one : tick c ≡ next = grind_qf (is, not_now, went) in
+        ap (ticks count) one
+          ∙ rest ran
+          ∙ both
+      where
+        both : after count (retire count (with_machine next to))
+            ≡ after (suc count) (retire (suc count) (with_machine c to))
+        both =
+            let clock : ((c.devices.clock + 1) % 2 ^ 64 + count) % 2 ^ 64
+                ≡ (c.devices.clock + suc count) % 2 ^ 64 = omega in
+            let retired : ((c.control.retired + 1) % 2 ^ 64 + count) % 2 ^ 64
+                ≡ (c.control.retired + suc count) % 2 ^ 64 = omega in
+            grind_qf (clock, retired)
+    goes_on CalledHost _ never _ = absurd grind_qf
+    goes_on HitBreakpoint _ never _ = absurd grind_qf
+    goes_on (Faulted _) _ never _ = absurd grind_qf
+
+-- ---- What the loop in `src/run.rt` needs of them
+
+-- After some of the ticks, those that are left lead to the same place.
+pub rest_of : (count left : ℕ) (c c' : Computer) → count ≤ left → ticks count c ≡ c'
+    → ticks (left - count) c' ≡ ticks left c
+rest_of count left c c' some_of is =
+    let whole : count + (left - count) ≡ left = omega (some_of) in
+    ap (ticks (left - count)) (sym is) ∙ sym (ticks-add count (left - count) c)
+      ∙ ap (λ n. ticks n c) whole
+
+pub quiet_before : (count longer : ℕ) (c : Computer) → count ≤ longer → Quiet longer c → Quiet count c
+quiet_before count longer c short (inl off) = inl off
+quiet_before count longer c short (inr early) = inr (omega (short, early))
+
+-- ---- What the loop in `stride` needs of them
+
+-- To run some steps and then others is to run them all.
+pub steps_more : (some_of more : ℕ) (m between to : Machine)
+    → steps some_of m ≡ some between → steps more between ≡ some to
+    → steps (some_of + more) m ≡ some to
+steps_more zero more m between to is rest =
+    ap (λ n. steps n m) (zero-add more) ∙ ap (steps more) (same m between is) ∙ rest
+  where
+    same : (a b : Machine) → some a ≡ some b → a ≡ b
+    same a b is = grind_qf (is)
+steps_more (suc some_of) more m between to is rest =
+    ap (λ n. steps n m) (suc-add some_of more)
+      ∙ goes_on (step m).1 is (λ went. steps_more some_of more (step m).0 between to went rest)
+  where
+    goes_on : (outcome : Outcome)
+        → elim outcome as (λ _. Option Machine) [
+          | Continue ↦ steps some_of (step m).0
+          | CalledHost ↦ none
+          | HitBreakpoint ↦ none
+          | Faulted _ ↦ none
+        ] ≡ some between
+        → (steps some_of (step m).0 ≡ some between → steps (some_of + more) (step m).0 ≡ some to)
+        → elim outcome as (λ _. Option Machine) [
+          | Continue ↦ steps (some_of + more) (step m).0
+          | CalledHost ↦ none
+          | HitBreakpoint ↦ none
+          | Faulted _ ↦ none
+        ] ≡ some to
+    goes_on Continue is later = later is
+    goes_on CalledHost never _ = absurd grind_qf
+    goes_on HitBreakpoint never _ = absurd grind_qf
+    goes_on (Faulted _) never _ = absurd grind_qf
+
+pub one_step : (m to : Machine) → step m ≡ (to, Continue) → steps 1 m ≡ some to
+one_step m to is = grind_qf (is)

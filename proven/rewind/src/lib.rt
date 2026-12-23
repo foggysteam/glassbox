@@ -9,7 +9,7 @@
 #![total]
 
 mod play;
-mod snapshot;
+pub mod snapshot;
 mod tape;
 
 pub use play::advance;

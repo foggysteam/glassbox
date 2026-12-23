@@ -1,0 +1,12 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "terminal",
+    o3 = True,
+    deps = [
+        "//computer",
+        "//history",
+        "//rulebook",
+        "@rattle//library/std",
+    ],
+)

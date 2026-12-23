@@ -1,0 +1,45 @@
+-- What it means to record a computer and to go back in time.
+
+pub mod Lemmas
+
+from Prim.Native.Nat use ℕ, ◌≤◌
+from Rattle.computer.specs use Computer, Control, Devices, Power, computer, ticks, type_in
+from Rattle.rewind.specs use Snapshot as MachineSnapshot, restored as machine_restored
+from native.Bool use ltb
+from native.List use length, take
+from std.Bool use cond
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+-- How many ticks are in a slice. It is no `abbrev`, so that no tactic counts down from it.
+pub slice : ℕ
+slice = 250000
+
+-- One slice of time. What is typed is a byte, or 256 for nothing.
+abbrev pub moment : (slice : ℕ) → Computer → (key : ℕ) → Computer
+moment slice c key = ticks slice (cond (ltb key 256) (type_in c (key ∷ [])) c)
+
+-- The computer after one slice for each of these keys
+abbrev pub play : (slice : ℕ) → Computer → (keys : List ℕ) → Computer
+play _ c [] = c
+play slice c (key ∷ rest) = play slice (moment slice c key) rest
+
+pub record Snapshot : Type 0 where
+  pub machine : MachineSnapshot
+  pub control : Control
+  pub devices : Devices
+  pub power : Power
+
+abbrev pub snapshot : MachineSnapshot → Control → Devices → Power → Snapshot
+snapshot machine control devices power =
+    record { machine = machine; control = control; devices = devices; power = power }
+
+abbrev pub restored : Snapshot → (start : Computer) → Computer
+restored it start =
+    computer (machine_restored it.machine start.machine) it.control it.devices it.power
+
+-- That a snapshot gives back the computer as it was after that many slices
+abbrev pub Right : (slice : ℕ) (start : Computer) (keys : List ℕ) → Snapshot → Type 0
+Right slice start keys it =
+    (it.machine.count ≤ length keys)
+      × (restored it start ≡ play slice start (take it.machine.count keys))

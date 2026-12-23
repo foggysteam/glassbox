@@ -1,0 +1,68 @@
+-- Going back gives exactly what was there the first time.
+
+from Prim.Native.Nat use min, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.computer.specs use Computer
+from Rattle.history.specs use Right, Snapshot, moment, play, restored
+from native.List use
+    drop, get_or, length, length-append, length-take_of_le, take, take-add, take-append_of_le,
+    take-suc, take-take
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- Replay
+
+-- To play some keys and then others is to play them all.
+pub play-append : (slice : ℕ) (m : Computer) (first rest : List ℕ)
+    → play slice m (first ++ rest) ≡ play slice (play slice m first) rest
+play-append slice m [] rest = refl
+play-append slice m (keys ∷ first) rest = play-append slice (moment slice m keys) first rest
+
+-- From the state after `from` slices, the keys that follow give the state after `from + more`.
+pub replay_exact : (slice : ℕ) (start : Computer) (keys : List ℕ) (from more : ℕ)
+    → play slice (play slice start (take from keys)) (take more (drop from keys))
+      ≡ play slice start (take (from + more) keys)
+replay_exact slice start keys from more =
+    sym (play-append slice start (take from keys) (take more (drop from keys)))
+      ∙ ap (play slice start) (sym (take-add from more keys))
+
+-- One slice more is one more `advance`, so going back one key short and playing that key gives the
+-- slice itself again.
+pub play-next : (slice : ℕ) (start : Computer) (keys : List ℕ) (count : ℕ) → count < length keys
+    → play slice start (take (count + 1) keys)
+      ≡ (moment slice (play slice start (take count keys)) (get_or keys count 0))
+play-next slice start keys count short =
+    ap (play slice start) (one_more keys count short)
+      ∙ play-append slice start (take count keys) (get_or keys count 0 ∷ [])
+  where
+    one_more : (keys : List ℕ) (count : ℕ) → count < length keys
+        → take (count + 1) keys ≡ take count keys ++ (get_or keys count 0 ∷ [])
+    one_more keys count short = grind (take-suc, short)
+
+-- It stays right when the computer goes on.
+pub right_after_more : (slice : ℕ) (start : Computer) (keys more : List ℕ) (it : Snapshot)
+    → Right slice start keys it → Right slice start (keys ++ more) it
+right_after_more slice start keys more it (within, same) =
+    (omega (length-append keys more, within),
+      same ∙ ap (play slice start) (sym (take-append_of_le it.machine.count keys more within)))
+
+-- It stays right when the future after it is forgotten.
+pub right_after_less : (slice : ℕ) (start : Computer) (keys : List ℕ) (left : ℕ) (it : Snapshot)
+    → left ≤ length keys → it.machine.count ≤ left → Right slice start keys it
+    → Right slice start (take left keys) it
+right_after_less slice start keys left it short within (_, same) =
+    (omega (length-take_of_le left keys short, within),
+      same ∙ ap (play slice start)
+        (sym (take-take it.machine.count left keys ∙ ap (λ count. take count keys) (min_is within))))
+  where
+    min_is : {a b : ℕ} → a ≤ b → min a b ≡ a
+    min_is le = omega (le)
+
+-- **Rewind is exact.** From any right snapshot, playing the keys that came after it gives the very
+-- computer that was there after `it.machine.count + more` slices: its registers, RAM, control registers and devices.
+pub rewind_exact : (slice : ℕ) (start : Computer) (keys : List ℕ) (it : Snapshot) (more : ℕ)
+    → Right slice start keys it
+    → play slice (restored it start) (take more (drop it.machine.count keys))
+      ≡ play slice start (take (it.machine.count + more) keys)
+rewind_exact slice start keys it more (_, same) =
+    ap (λ m. play slice m (take more (drop it.machine.count keys))) same
+      ∙ replay_exact slice start keys it.machine.count more

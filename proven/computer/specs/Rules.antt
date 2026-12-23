@@ -1,0 +1,476 @@
+-- The rulebook of a whole computer: the machine of `rulebook`, and what an operating system needs
+-- around it. That is the manual's A and Zicsr extensions, machine mode and user mode, traps, a timer,
+-- and a serial port.
+--
+-- One `tick` is one instruction, or one moment asleep. It asks the machine to run the instruction
+-- at `pc`. The machine leaves its state alone if it can't, and says why, and that is where these
+-- rules begin.
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from RattleIntegers.Integer use ltb_ℤ
+from Rattle.rulebook.specs.Rulebook use
+    BadFetch, BadJump, BadLoad, BadStore, BadWord, Byte, CalledHost, Continue, Fault, Faulted, Half,
+    HitBreakpoint, Machine, Width, Word, add, bits, in_ram, load_of, machine, ram_start,
+    read, signed, step, store_of, value_at, widened, with_value, written
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- ---- The computer
+
+-- The control registers, by what they hold. The manual's names are in `control_value`.
+pub record Control : Type 0 where
+  -- Machine mode, or else user mode
+  pub privileged : Bool
+  -- Whether machine mode lets itself be interrupted. User mode always does.
+  pub interruptible : Bool
+  -- What those two were before the latest trap
+  pub was_privileged : Bool
+  pub was_interruptible : Bool
+  -- Whether the timer may interrupt at all
+  pub timer_enabled : Bool
+  -- Where a trap goes
+  pub vector : ℕ
+  pub scratch : ℕ
+  -- The `pc` that a trap came from, why it came, and the address or the word that was to blame
+  pub resume : ℕ
+  pub cause : ℕ
+  pub detail : ℕ
+  -- The address that `lr.w` reserved. 0 stands for none, as it is never in RAM.
+  pub reserved : ℕ
+  -- How many instructions ran to their end
+  pub retired : ℕ
+
+pub record Devices : Type 0 where
+  -- How many ticks there were
+  pub clock : ℕ
+  -- The timer goes off when the clock gets here.
+  pub deadline : ℕ
+  -- The serial port's registers that remember anything
+  pub line_control : ℕ
+  pub enabled : ℕ
+  -- What was typed and not read yet, and all that was ever written to the serial port
+  pub typed : List ℕ
+  pub shown : List ℕ
+
+pub data Power : Type 0 where
+  Running : Power
+  -- `wfi` ran, and the timer has not gone off since.
+  Asleep : Power
+  Off : Power
+
+pub record Computer : Type 0 where
+  pub machine : Machine
+  pub control : Control
+  pub devices : Devices
+  pub power : Power
+
+abbrev pub with_machine : Computer → Machine → Computer
+with_machine c m = record {
+  machine = m; control = c.control; devices = c.devices; power = c.power
+}
+
+abbrev pub with_control : Computer → Control → Computer
+with_control c control = record {
+  machine = c.machine; control = control; devices = c.devices; power = c.power
+}
+
+abbrev pub with_devices : Computer → Devices → Computer
+with_devices c devices = record {
+  machine = c.machine; control = c.control; devices = devices; power = c.power
+}
+
+abbrev pub with_power : Computer → Power → Computer
+with_power c power = record {
+  machine = c.machine; control = c.control; devices = c.devices; power = power
+}
+
+abbrev pub retire : (count : ℕ) → Computer → Computer
+retire count c = with_control c (record c.control { retired = (c.control.retired + count) % 2 ^ 64 })
+
+-- The instruction is done: its result goes to `rd`, and `pc` moves on.
+abbrev pub done : Computer → (rd value : ℕ) → Computer
+done c rd value =
+    retire 1 (with_machine c
+      (machine (add c.machine.pc 4) (written c.machine.registers rd value) c.machine.ram))
+
+-- ---- Traps
+
+abbrev pub trap : Computer → (cause detail : ℕ) → Computer
+trap c cause detail = record {
+  machine = machine c.control.vector c.machine.registers c.machine.ram;
+  control = record {
+    privileged = true;
+    interruptible = false;
+    was_privileged = c.control.privileged;
+    was_interruptible = c.control.interruptible;
+    timer_enabled = c.control.timer_enabled;
+    vector = c.control.vector;
+    scratch = c.control.scratch;
+    resume = c.machine.pc;
+    cause = cause;
+    detail = detail;
+    reserved = c.control.reserved;
+    retired = c.control.retired;
+  };
+  devices = c.devices;
+  power = Running;
+}
+
+-- The manual's numbers for why a trap came
+abbrev pub illegal : Computer → (word : ℕ) → Computer
+illegal c word = trap c 2 word
+
+abbrev pub refuse_load : Computer → (address : ℕ) → Computer
+refuse_load c address = trap c 5 address
+
+abbrev pub refuse_store : Computer → (address : ℕ) → Computer
+refuse_store c address = trap c 7 address
+
+abbrev pub call : Computer → Computer
+call c = trap c (cond c.control.privileged 11 8) 0
+
+-- `mret` goes back to where the latest trap came from.
+abbrev pub return_from_trap : Computer → Computer
+return_from_trap c = retire 1 (record {
+  machine = machine c.control.resume c.machine.registers c.machine.ram;
+  control = record {
+    privileged = c.control.was_privileged;
+    interruptible = c.control.was_interruptible;
+    was_privileged = false;
+    was_interruptible = true;
+    timer_enabled = c.control.timer_enabled;
+    vector = c.control.vector;
+    scratch = c.control.scratch;
+    resume = c.control.resume;
+    cause = c.control.cause;
+    detail = c.control.detail;
+    reserved = c.control.reserved;
+    retired = c.control.retired;
+  };
+  devices = c.devices;
+  power = c.power;
+})
+
+-- ---- The timer
+
+-- Whether the timer has gone off, and is wanted
+abbrev pub due : Computer → Bool
+due c = c.control.timer_enabled && leb c.devices.deadline c.devices.clock
+
+-- Whether it interrupts now
+abbrev pub interrupted : Computer → Bool
+interrupted c = due c && (c.control.interruptible || not c.control.privileged)
+
+-- ---- Control registers
+
+abbrev pub flag : Bool → (place : ℕ) → ℕ
+flag it place = cond it place 0
+
+-- The value of the control register with this number, or `none` if there is no such register.
+abbrev pub control_value : Control → Devices → (number : ℕ) → Option ℕ
+control_value it devices number =
+    let clock = devices.clock in
+    -- `mstatus`, `misa` (a 32-bit machine with A, I, M and user mode), `mie`, `mtvec`
+    cond (eqb number 768)
+      (some (flag it.interruptible 8 + flag it.was_interruptible 128 + flag it.was_privileged 6144))
+      (cond (eqb number 769) (some 1074794753)
+        (cond (eqb number 772) (some (flag it.timer_enabled 128))
+          (cond (eqb number 773) (some it.vector)
+            -- `mscratch`, `mepc`, `mcause`, `mtval`
+            (cond (eqb number 832) (some it.scratch)
+              (cond (eqb number 833) (some it.resume)
+                (cond (eqb number 834) (some it.cause)
+                  (cond (eqb number 835) (some it.detail)
+                    -- `mip`
+                    (cond (eqb number 836) (some (flag (leb devices.deadline clock) 128))
+                      -- `mcycle`, `cycle` and `time`, and their upper halves
+                      (cond ((eqb number 2816 || eqb number 3072) || eqb number 3073)
+                        (some (clock % 2 ^ 32))
+                        (cond ((eqb number 2944 || eqb number 3200) || eqb number 3201)
+                          (some (clock / 2 ^ 32))
+                          -- `minstret` and `instret`, and their upper halves
+                          (cond (eqb number 2818 || eqb number 3074)
+                            (some (it.retired % 2 ^ 32))
+                          (cond (eqb number 2946 || eqb number 3202)
+                            (some (it.retired / 2 ^ 32))
+                          -- `mcounteren`, `menvcfg`, `mstatush`, `menvcfgh`, `mcountinhibit`, and
+                          -- from `mvendorid` to `mconfigptr`: they are there, and always 0.
+                          (cond ((((((eqb number 774 || eqb number 778) || eqb number 784)
+                                  || eqb number 794) || eqb number 800)
+                                || (leb 3857 number && leb number 3861))
+                              -- `tselect`, `tdata1` and `tdata2`: there are no triggers.
+                              || (leb 1952 number && leb number 1954))
+                            (some 0) none)))))))))))))
+
+-- A write. The registers that aren't here ignore it, and so do bits that have no meaning here.
+abbrev pub control_written : Control → (number value : ℕ) → Control
+control_written it number value =
+    cond (eqb number 768)
+      (record {
+        privileged = it.privileged;
+        interruptible = eqb (bits value 3 1) 1;
+        was_privileged = eqb (bits value 11 2) 3;
+        was_interruptible = eqb (bits value 7 1) 1;
+        timer_enabled = it.timer_enabled; vector = it.vector; scratch = it.scratch;
+        resume = it.resume; cause = it.cause; detail = it.detail; reserved = it.reserved;
+        retired = it.retired;
+      })
+      (cond (eqb number 772) (record it { timer_enabled = eqb (bits value 7 1) 1 })
+        (cond (eqb number 773) (record it { vector = value - value % 4 })
+          (cond (eqb number 832) (record it { scratch = value })
+            (cond (eqb number 833) (record it { resume = value - value % 4 })
+              (cond (eqb number 834) (record it { cause = value })
+                (cond (eqb number 835) (record it { detail = value })
+                  (cond (eqb number 2818)
+                    (record it { retired = it.retired / 2 ^ 32 * 2 ^ 32 + value })
+                    (cond (eqb number 2946)
+                      (record it { retired = value * 2 ^ 32 + it.retired % 2 ^ 32 }) it))))))))
+
+-- `csrrw`, `csrrs` and `csrrc`, whose lowest two bits of `funct3` are 1, 2 and 3
+abbrev pub combined : (kind old operand : ℕ) → ℕ
+combined kind old operand =
+    cond (eqb kind 1) operand
+      (cond (eqb kind 2) (bit_or old operand) (bit_and old (4294967295 - operand)))
+
+abbrev pub control_access : Computer → (word : ℕ) → Computer
+control_access c word =
+    let number = bits word 20 12 in
+    let source = bits word 15 5 in
+    let kind = bits word 12 2 in
+    let operand = cond (eqb (bits word 14 1) 1) source (read c.machine source) in
+    -- To set or clear no bits, by naming register 0, is not a write.
+    let writes = eqb kind 1 || not (eqb source 0) in
+    elim (control_value c.control c.devices number) as (λ _. Computer) [
+      | none ↦ illegal c word
+      | some old ↦
+          -- User mode has none of them. The numbers from 3072 up can't be written.
+          cond (not c.control.privileged || (writes && leb 3072 number)) (illegal c word)
+            (let changed = cond writes
+                  (with_control c (control_written c.control number (combined kind old operand))) c in
+              let after = done changed (bits word 7 5) old in
+              -- One that writes `minstret` or its upper half isn't counted.
+              cond (writes && (eqb number 2818 || eqb number 2946))
+                (with_control after
+                  (record after.control { retired = changed.control.retired }))
+                after)
+    ]
+
+-- ---- Atomic instructions. With one processor, nothing can come between their load and store.
+
+abbrev pub amo_result : (operation old operand : ℕ) → Option ℕ
+amo_result operation old operand =
+    cond (eqb operation 0) (some (add old operand))
+      (cond (eqb operation 1) (some operand)
+        (cond (eqb operation 4) (some (bit_xor old operand))
+          (cond (eqb operation 8) (some (bit_or old operand))
+            (cond (eqb operation 12) (some (bit_and old operand))
+              (cond (eqb operation 16) (some (cond (ltb_ℤ (signed old) (signed operand)) old operand))
+                (cond (eqb operation 20)
+                  (some (cond (ltb_ℤ (signed old) (signed operand)) operand old))
+                  (cond (eqb operation 24) (some (cond (ltb old operand) old operand))
+                    (cond (eqb operation 28) (some (cond (ltb old operand) operand old))
+                      none))))))))
+
+abbrev pub reserving : Computer → (address : ℕ) → Computer
+reserving c address = with_control c (record c.control { reserved = address })
+
+abbrev pub storing : Computer → (address value : ℕ) → Computer
+storing c address value =
+    with_machine c (machine c.machine.pc c.machine.registers
+        (with_value c.machine.ram (address - ram_start) Word value))
+
+abbrev pub atomic : Computer → (word : ℕ) → Computer
+atomic c word =
+    let operation = bits word 27 5 in
+    let rd = bits word 7 5 in
+    let address = read c.machine (bits word 15 5) in
+    let operand = read c.machine (bits word 20 5) in
+    let usable = eqb (address % 4) 0 && in_ram c.machine.ram address 4 in
+    let old = value_at c.machine.ram (address - ram_start) Word in
+    cond (not (eqb (bits word 12 3) 2)) (illegal c word)
+      -- `lr.w`
+      (cond (eqb operation 2)
+        (cond (not (eqb (bits word 20 5) 0)) (illegal c word)
+          (cond usable (done (reserving c address) rd old) (refuse_load c address)))
+        -- `sc.w`, which answers 0 if it stored
+        (cond (eqb operation 3)
+          (cond usable
+            (cond (eqb c.control.reserved address)
+              (done (storing (reserving c 0) address operand) rd 0)
+              (done (reserving c 0) rd 1))
+            (refuse_store c address))
+          (elim (amo_result operation old operand) as (λ _. Computer) [
+            | none ↦ illegal c word
+            | some new ↦ cond usable (done (storing c address new) rd old) (refuse_store c address)
+          ])))
+
+-- ---- The words that are not in RV32IM
+
+abbrev pub special : Computer → (word : ℕ) → Computer
+special c word =
+    cond (eqb (bits word 0 7) 47) (atomic c word)
+      (cond (not (eqb (bits word 0 7) 115)) (illegal c word)
+        (cond (not (eqb (bits word 12 2) 0)) (control_access c word)
+          -- `mret`
+          (cond (eqb word 807403635 && c.control.privileged) (return_from_trap c)
+            -- `wfi`
+            (cond (eqb word 273678451) (with_power (done c 0 0) Asleep) (illegal c word)))))
+
+-- ---- Devices: a serial port like the 16550, a timer like SiFive's CLINT, and a switch. Each has the
+-- ---- address that it has on QEMU's `virt` board. The serial port wants bytes, and the others words.
+
+abbrev pub is_byte : Width → Bool
+is_byte Byte = true
+is_byte Half = false
+is_byte Word = false
+
+abbrev pub is_word : Width → Bool
+is_word Byte = false
+is_word Half = false
+is_word Word = true
+
+abbrev pub anything_typed : List ℕ → ℕ
+anything_typed [] = 0
+anything_typed (_ ∷ _) = 1
+
+abbrev pub first_typed : List ℕ → ℕ
+first_typed [] = 0
+first_typed (key ∷ _) = key
+
+abbrev pub after_first : List ℕ → List ℕ
+after_first [] = []
+after_first (_ ∷ rest) = rest
+
+-- Whether the serial port's first register is part of the baud rate at the moment
+abbrev pub setting_rate : Devices → Bool
+setting_rate it = leb 128 it.line_control
+
+-- What the serial port wants to say, of what it was told to: 4 for a byte to read, 2 for being ready
+-- to send, or else 1. No interrupt comes of it, so Linux asks from time to time.
+abbrev pub waiting : Devices → ℕ
+waiting it =
+    cond (eqb (anything_typed it.typed) 1 && eqb (it.enabled % 2) 1) 4
+      (cond (eqb (it.enabled / 2 % 2) 1) 2 1)
+
+-- What a load from this address gives, if there is a device
+abbrev pub device_value : Devices → Width → (address : ℕ) → Option ℕ
+device_value it width address =
+    cond (is_byte width && (leb 268435456 address && ltb address 268435464))
+      (some
+        (cond (eqb address 268435456) (cond (setting_rate it) 0 (first_typed it.typed))
+          (cond (eqb address 268435457) (cond (setting_rate it) 0 it.enabled)
+            (cond (eqb address 268435458) (waiting it)
+              (cond (eqb address 268435459) it.line_control
+                -- It is always ready to send, and may have a byte to read.
+                (cond (eqb address 268435461) (96 + anything_typed it.typed)
+                  -- The other end is there.
+                  (cond (eqb address 268435462) 176 0)))))))
+      (cond (not (is_word width)) none
+        (cond (eqb address 33570816) (some (it.deadline % 2 ^ 32))
+          (cond (eqb address 33570820) (some (it.deadline / 2 ^ 32))
+            (cond (eqb address 33603576) (some (it.clock % 2 ^ 32))
+              (cond (eqb address 33603580) (some (it.clock / 2 ^ 32))
+                (cond (eqb address 33554432 || eqb address 1048576) (some 0) none))))))
+
+-- Reading a typed byte takes it.
+abbrev pub after_load : Devices → (address : ℕ) → Devices
+after_load it address =
+    cond (eqb address 268435456 && not (setting_rate it))
+      (record it { typed = after_first it.typed }) it
+
+abbrev pub from_device : Computer → (word address : ℕ) → Computer
+from_device c word address =
+    elim (load_of (bits word 12 3)) as (λ _. Computer) [
+      | none ↦ refuse_load c address
+      | some how ↦
+          elim (device_value c.devices how.0 address) as (λ _. Computer) [
+            | none ↦ refuse_load c address
+            | some value ↦
+                done (with_devices c (after_load c.devices address)) (bits word 7 5)
+                  (widened value how.0 how.1)
+          ]
+    ]
+
+abbrev pub is_device : Width → (address : ℕ) → Bool
+is_device width address =
+    cond (is_byte width) (leb 268435456 address && ltb address 268435464)
+      (is_word width
+        && (((((eqb address 33570816 || eqb address 33570820) || eqb address 33603576)
+          || eqb address 33603580) || eqb address 33554432) || eqb address 1048576))
+
+-- What a store does to the devices. The clock ignores it.
+abbrev pub after_store : Devices → (address value : ℕ) → Devices
+after_store it address value =
+    cond (eqb address 268435456)
+      (cond (setting_rate it) it (record it { shown = it.shown ++ (value % 2 ^ 8 ∷ []) }))
+      (cond (eqb address 268435457)
+        (cond (setting_rate it) it (record it { enabled = value % 2 ^ 4 }))
+      (cond (eqb address 268435459) (record it { line_control = value % 2 ^ 8 })
+        (cond (eqb address 33570816)
+          (record it { deadline = it.deadline / 2 ^ 32 * 2 ^ 32 + value })
+          (cond (eqb address 33570820)
+            (record it { deadline = value * 2 ^ 32 + it.deadline % 2 ^ 32 }) it))))
+
+-- The switch takes one number for off and one for a restart, which is also the end here.
+abbrev pub turns_off : (address value : ℕ) → Bool
+turns_off address value = eqb address 1048576 && (eqb value 21845 || eqb value 30583)
+
+abbrev pub to_device : Computer → (word address : ℕ) → Computer
+to_device c word address =
+    let value = read c.machine (bits word 20 5) in
+    elim (store_of (bits word 12 3)) as (λ _. Computer) [
+      | none ↦ refuse_store c address
+      | some width ↦
+          cond (is_device width address)
+            (with_power (done (with_devices c (after_store c.devices address value)) 0 0)
+              (cond (turns_off address value) Off c.power))
+            (refuse_store c address)
+    ]
+
+-- ---- One tick
+
+abbrev pub fetched : Machine → ℕ
+fetched m = value_at m.ram (m.pc - ram_start) Word
+
+-- What the machine could not do by itself
+abbrev pub handled : Computer → Fault → Computer
+handled c (BadFetch address) = trap c 1 address
+handled c (BadWord word) = special c word
+handled c (BadJump target) = trap c 0 target
+handled c (BadLoad address) = from_device c (fetched c.machine) address
+handled c (BadStore address) = to_device c (fetched c.machine) address
+
+abbrev pub run_one : Computer → Computer
+run_one c =
+    elim (step c.machine).1 as (λ _. Computer) [
+      | Continue ↦ retire 1 (with_machine c (step c.machine).0)
+      | CalledHost ↦ call c
+      | HitBreakpoint ↦ trap c 3 0
+      | Faulted fault ↦ handled c fault
+    ]
+
+abbrev pub later : Computer → Computer
+later c = with_devices c (record c.devices { clock = (c.devices.clock + 1) % 2 ^ 64 })
+
+abbrev pub awake : Computer → Computer
+awake c = with_power c Running
+
+abbrev pub tick : Computer → Computer
+tick c =
+    elim c.power as (λ _. Computer) [
+      | Off ↦ c
+      | Asleep ↦
+          cond (interrupted c) (later (trap c 2147483655 0))
+            (cond (due c) (later (run_one (awake c))) (later c))
+      | Running ↦ cond (interrupted c) (later (trap c 2147483655 0)) (later (run_one c))
+    ]
+
+abbrev pub ticks : (count : ℕ) → Computer → Computer
+ticks zero c = c
+ticks (suc count) c = ticks count (tick c)
+
+-- Someone types.
+abbrev pub type_in : Computer → (keys : List ℕ) → Computer
+type_in c keys = with_devices c (record c.devices { typed = c.devices.typed ++ keys })

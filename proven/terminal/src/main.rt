@@ -1,0 +1,135 @@
+//! `terminal KERNEL TREE` runs Linux, with its terminal in the browser at http://localhost:8070.
+//!
+//! The computer runs here. The page sends what is typed and how much time went by, and gets the new
+//! text of the terminal. It can also ask for any earlier moment, and go on from there.
+//! Only programs on this computer can connect.
+
+#![targets("x86_64-linux")]
+
+mod request;
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::time::Duration;
+
+use computer::{Power, boot};
+use history::{NOTHING, Tape};
+use request::Request;
+
+const ADDRESS: &str = "127.0.0.1:8070";
+/// 32 MiB, as the device tree says
+const RAM_SIZE: usize = 0x200_0000;
+/// The most slices for one request, so that the page never waits for long
+const MOST_SLICES: usize = 200;
+
+const PAGE: &str = include_str!("page.html");
+
+#[unconfined]
+fn main() -> u8 {
+    let mut arguments = std::env::args();
+    let _path = arguments.next();
+    let (Some(kernel), Some(tree)) = (arguments.next(), arguments.next()) else {
+        eprintln!("usage: terminal KERNEL TREE");
+        return 2;
+    };
+    let (Ok(kernel), Ok(tree)) = (std::fs::read(kernel.as_str()), std::fs::read(tree.as_str())) else {
+        eprintln!("a file can't be read");
+        return 2;
+    };
+    let Some(computer) = boot(&kernel, &tree, RAM_SIZE) else {
+        eprintln!("the kernel doesn't fit in RAM");
+        return 2;
+    };
+    let mut tape = Tape::new(computer);
+    let Ok(listener) = TcpListener::bind(ADDRESS) else {
+        eprintln!("{ADDRESS} is in use");
+        return 1;
+    };
+    eprintln!("Linux is at http://localhost:8070");
+
+    loop {
+        let Ok((mut stream, _)) = listener.accept() else { continue };
+        let answered = match read_request(&mut stream) {
+            Request::Page => {
+                answer(&mut stream, "200 OK", "text/html; charset=utf-8", PAGE.as_bytes())
+            }
+            Request::Run { slices, from, typed } => {
+                let slices = (slices as usize).max(typed.len()).min(MOST_SLICES);
+                for index in 0..slices {
+                    let key = match typed.get(index) {
+                        Some(byte) => u16::from(*byte),
+                        None => NOTHING,
+                    };
+                    if tape.state().power != Power::Off {
+                        tape.record(key);
+                    }
+                }
+                send(&mut stream, &tape, from as usize)
+            }
+            Request::Go { slices } => {
+                tape.go_to(slices as usize);
+                send(&mut stream, &tape, 0)
+            }
+            Request::Unknown => answer(&mut stream, "404 Not Found", "text/plain", b"not found"),
+        };
+        // The page may have been closed in the meantime, and the next one can go on.
+        let _ = answered;
+    }
+}
+
+/// Browsers may open a connection before they need it. One that sends nothing is soon given up, so
+/// that it can't hold up the others.
+#[unconfined]
+fn read_request(stream: &mut TcpStream) -> Request {
+    if stream.set_read_timeout(Some(Duration::from_millis(100))).is_err() {
+        return Request::Unknown;
+    }
+    let mut buffer = [0u8; 4096];
+    let mut text: Vec<u8> = Vec::new();
+    while text.len() < 16_384 && !request::is_whole(&text) {
+        match stream.read(&mut buffer) {
+            Ok(0) | Err(_) => return Request::Unknown,
+            Ok(count) => match buffer.get(..count) {
+                Some(bytes) => text.extend_from_slice(bytes),
+                None => return Request::Unknown,
+            },
+        }
+    }
+    request::parse(&text)
+}
+
+/// Sends the terminal's text from there on, or all of it if there isn't so much, and where in time
+/// the computer is.
+#[unconfined]
+fn send(stream: &mut TcpStream, tape: &Tape, from: usize) -> std::io::Result<()> {
+    let state = tape.state();
+    let (from, text) = match state.devices.shown.get(from..) {
+        Some(text) => (from, text),
+        None => (0, state.devices.shown.as_slice()),
+    };
+    let position = tape.position();
+    let total = tape.len();
+    let ticks = state.devices.clock;
+    let instructions = state.control.retired;
+    let power = match state.power {
+        Power::Running => "running",
+        Power::Asleep => "asleep",
+        Power::Off => "off",
+    };
+    let kind = format!(
+        "application/octet-stream\r\nComputer: {from} {position} {total} {ticks} {instructions} {power}"
+    );
+    answer(stream, "200 OK", kind.as_str(), text)
+}
+
+/// Sends one answer. `kind` is its content type, and may go on with more header lines.
+#[unconfined]
+fn answer(stream: &mut TcpStream, status: &str, kind: &str, body: &[u8]) -> std::io::Result<()> {
+    let length = body.len();
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {length}\r\n\
+         Cache-Control: no-store\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(body)
+}

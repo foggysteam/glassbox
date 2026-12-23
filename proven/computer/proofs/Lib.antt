@@ -1,0 +1,89 @@
+-- What the default tactic leaves open. It proves the rest.
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+from Rattle.core.specs.Lemmas.Auto use with_elements
+
+from Prim.Native.Nat use ℕ, ◌≤◌
+use Rattle.computer.crate.needs as needs
+from Rattle.computer.specs use Asleep, Off, Running, retire, with_machine
+from Rattle.computer.specs.Lemmas.Leaps use
+    Calm, Quiet, after, leaps, one_step, quiet_before, rest_of, sleeps,
+    steps_more, ticks_off
+from Rattle.computer.specs.Lemmas.Steps use
+    after_breakpoint, after_call, after_fault, load_was_fetched, stepped, store_was_fetched
+
+from Rattle.translator.specs use steps
+from native.List use get_or-set-ne, length-append, length-replicate, replicate
+from std.List use append_assoc
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use sym, ◌∙◌, ◌≡◌
+
+pub run-impl-Computer-run_one-handle-requires-clause-stopped {𝓁} : needs.run-impl-Computer-run_one-handle-requires-clause-stopped-goal {𝓁}
+run-impl-Computer-run_one-handle-requires-clause-stopped known =
+    after_fault known.fields_of-self.machine known.borrow-step.new known.in-Fault.field-0 (grind)
+
+-- ---- `run`
+
+pub run-impl-Computer-run-returns-then-eq {𝓁} : needs.run-impl-Computer-run-returns-then-eq-goal {𝓁}
+run-impl-Computer-run-returns-then-eq known =
+    let off : known.loop-left.self.power ≡ Off = grind in
+    known.end-self ∙ sym (ticks_off known.loop-left.left known.loop-left.self off)
+      ∙ known.loop-left.invariant
+
+pub run-impl-Computer-run-loop-left-preserved {𝓁} : needs.run-impl-Computer-run-loop-left-preserved-goal {𝓁}
+run-impl-Computer-run-loop-left-preserved known =
+    let c = known.loop-left.self in
+    let count = known.quiet-quiet.result in
+    let asleep : c.power ≡ Asleep = grind in
+    let quiet : Quiet count c = elim known.quiet-quiet.ensures.quiet [
+      | inl none ↦ absurd (grind)
+      | inr it ↦ it
+    ] in
+    let slept = sleeps count c asleep (grind, grind) quiet in
+    grind (rest_of count known.loop-left.left c (after count c) known.quiet-quiet.ensures.short slept)
+
+pub run-impl-Computer-run-loop-left-preserved-2 {𝓁} : needs.run-impl-Computer-run-loop-left-preserved-2-goal {𝓁}
+run-impl-Computer-run-loop-left-preserved-2 known =
+    let c = known.loop-left.self in
+    let count = known.stride-ran.result in
+    let running : c.power ≡ Running = grind in
+    let short : count ≤ known.if-held.calm = grind in
+    let calm : Calm count c = elim known.if-held.branch [
+      | inl way ↦ inr (grind, grind)
+      | inr way ↦ inl (elim known.quiet-quiet.ensures.quiet [
+          | inl none ↦ absurd (grind)
+          | inr it ↦ quiet_before count known.quiet-quiet.result c (grind) it
+        ])
+    ] in
+    let went : steps count c.machine ≡ some known.borrow-stride.new = grind in
+    let leapt = leaps count c known.borrow-stride.new went running (grind, grind) (grind) calm in
+    let within : count ≤ known.loop-left.left = grind in
+    grind (rest_of count known.loop-left.left c (after count (retire count (with_machine c known.borrow-stride.new)))
+        within leapt)
+
+-- ---- `boot`
+
+pub boot-boot-invariant_of-result {𝓁} : needs.boot-boot-invariant_of-result-goal {𝓁}
+boot-boot-invariant_of-result known =
+    grind (with_elements, length-append, length-replicate, get_or-set-ne {A = ℕ} (replicate 32 0) 11 0)
+
+pub boot-boot-returns {𝓁} : needs.boot-boot-returns-goal {𝓁}
+boot-boot-returns known = grind (append_assoc, with_elements)
+
+-- ---- `stride`
+
+pub run-stride-loop-ran-preserved {𝓁} : needs.run-stride-loop-ran-preserved-goal {𝓁}
+run-stride-loop-ran-preserved known =
+    let one = one_step known.loop-ran.machine known.borrow-step.new (grind) in
+    let all = steps_more known.loop-ran.ran 1 known.args.machine.old known.loop-ran.machine
+        known.borrow-step.new known.loop-ran.invariant.1 one in
+    grind (all)
+
+pub run-stride-returns-in-SystemCall-clause-runs {𝓁} : needs.run-stride-returns-in-SystemCall-clause-runs-goal {𝓁}
+run-stride-returns-in-SystemCall-clause-runs known =
+    grind (known.loop-ran.invariant.1, stepped known.loop-ran.machine)
