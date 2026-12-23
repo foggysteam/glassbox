@@ -1,0 +1,71 @@
+-- `alu` and `multiply_or_divide` as the emulator computes them, and that the rulebook agrees.
+-- The definitions copy `src/lib.rt`, with what the library's contracts say of each method.
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from RattleIntegers.Integer use floor_div, ltb_ℤ, modulo, pos, ◌%ℤ◌, ◌*ℤ◌, ◌/ℤ◌
+from Rattle.machine.specs use alu_operation
+from Rattle.machine.specs.Lemmas.Products use amount_is, high_is, wrapped_is
+from Rattle.rulebook.specs.Rulebook use add, compute, long_operation_of, signed, wrap
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true
+from std.Path use ap, refl, ◌≡◌
+
+abbrev pub alu : (funct3 : ℕ) (other : Bool) (a b : ℕ) → ℕ
+alu funct3 other a b =
+    let amount = bit_and b 31 in
+    cond (eqb funct3 0) (cond other ((a + 2 ^ 32 - b) % 2 ^ 32) (add a b))
+      (cond (eqb funct3 1) (a * 2 ^ amount % 2 ^ 32)
+        (cond (eqb funct3 2) (cond (ltb_ℤ (signed a) (signed b)) 1 0)
+          (cond (eqb funct3 3) (cond (ltb a b) 1 0)
+            (cond (eqb funct3 4) (bit_xor a b)
+              (cond (eqb funct3 5)
+                (cond other (wrap (floor_div (signed a) (2 ^ amount))) (a / 2 ^ amount))
+                (cond (eqb funct3 6) (bit_or a b) (bit_and a b)))))))
+
+abbrev pub multiply_or_divide : (funct3 a b : ℕ) → ℕ
+multiply_or_divide funct3 a b =
+    cond (eqb funct3 0) (a * b % 2 ^ 32)
+      (cond (eqb funct3 1) (modulo (signed a *ℤ signed b) (2 ^ 64) / 2 ^ 32)
+        (cond (eqb funct3 2) (modulo (signed a *ℤ pos b) (2 ^ 64) / 2 ^ 32)
+          (cond (eqb funct3 3) (a * b / 2 ^ 32)
+            (cond (eqb funct3 4)
+              (cond (eqb b 0) (2 ^ 32 - 1) (wrap (signed (wrap (signed a /ℤ signed b)))))
+              (cond (eqb funct3 5) (cond (eqb b 0) (2 ^ 32 - 1) (a / b))
+                (cond (eqb funct3 6) (cond (eqb b 0) a (wrap (signed a %ℤ signed b)))
+                  (cond (eqb b 0) a (a % b))))))))
+
+-- To show something of every funct3, show it of each.
+pub each : (P : ℕ → Type 0) → P 0 → P 1 → P 2 → P 3 → P 4 → P 5 → P 6 → P 7
+    → (funct3 : ℕ) → funct3 < 8 → P funct3
+each P p0 p1 p2 p3 p4 p5 p6 p7 zero _ = p0
+each P p0 p1 p2 p3 p4 p5 p6 p7 (suc zero) _ = p1
+each P p0 p1 p2 p3 p4 p5 p6 p7 (suc (suc zero)) _ = p2
+each P p0 p1 p2 p3 p4 p5 p6 p7 (suc (suc (suc zero))) _ = p3
+each P p0 p1 p2 p3 p4 p5 p6 p7 (suc (suc (suc (suc zero)))) _ = p4
+each P p0 p1 p2 p3 p4 p5 p6 p7 (suc (suc (suc (suc (suc zero))))) _ = p5
+each P p0 p1 p2 p3 p4 p5 p6 p7 (suc (suc (suc (suc (suc (suc zero)))))) _ = p6
+each P p0 p1 p2 p3 p4 p5 p6 p7 (suc (suc (suc (suc (suc (suc (suc zero))))))) _ = p7
+each P p0 p1 p2 p3 p4 p5 p6 p7 (suc (suc (suc (suc (suc (suc (suc (suc k)))))))) small = absurd omega
+
+pub alu_is : (funct3 : ℕ) (other : Bool) (a b : ℕ) → funct3 < 8
+    → alu funct3 other a b ≡ compute (alu_operation funct3 other) a b
+alu_is funct3 other a b small =
+    each (λ it. alu it other a b ≡ compute (alu_operation it other) a b)
+      (addition other) (ap (λ it. a * 2 ^ it % 2 ^ 32) (amount_is b)) refl refl refl
+      (right_shift other) refl refl funct3 small
+  where
+    addition : (it : Bool) → alu 0 it a b ≡ compute (alu_operation 0 it) a b
+    addition true = refl
+    addition false = refl
+
+    right_shift : (it : Bool) → alu 5 it a b ≡ compute (alu_operation 5 it) a b
+    right_shift true = ap (λ it. wrap (floor_div (signed a) (2 ^ it))) (amount_is b)
+    right_shift false = ap (λ it. a / 2 ^ it) (amount_is b)
+
+pub multiply_or_divide_is : (funct3 a b : ℕ) → funct3 < 8
+    → multiply_or_divide funct3 a b ≡ compute (long_operation_of funct3) a b
+multiply_or_divide_is funct3 a b small =
+    each (λ it. multiply_or_divide it a b ≡ compute (long_operation_of it) a b)
+      refl (high_is (signed a *ℤ signed b)) (high_is (signed a *ℤ pos b)) refl
+      (ap (cond (eqb b 0) (2 ^ 32 - 1)) (wrapped_is (signed a /ℤ signed b))) refl refl refl
+      funct3 small

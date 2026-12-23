@@ -1,0 +1,9 @@
+//! Loads programs and runs them, on either machine or on both at once.
+//!
+//! Nothing here does any IO. A program's requests come back as events, for the caller to act on.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+pub mod elf;
+pub mod host;

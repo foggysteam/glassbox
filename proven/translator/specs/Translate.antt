@@ -1,0 +1,257 @@
+-- From RISC-V to x86. `translated` computes the machine code of a block of words, and `follow` says
+-- in the rulebook's terms what that code has to do. `Lemmas/Correct` proves that it does.
+--
+-- A guest register stays in memory: `rdi` points at the 32 of them, `rsi` at RAM, and `rdx` is RAM's
+-- length. An instruction works in `rax` and `rcx`, and `r8` holds the answer to leave with.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from Rattle.rulebook.specs.Rulebook use
+    Add, AddUpperToPc, And, Branch, Breakpoint, Byte, Condition, Divide, DivideUnsigned, Equal,
+    Fence, GreaterOrEqual, GreaterOrEqualUnsigned, Half, Instruction, Jump, JumpRegister, Less,
+    LessUnsigned, Load, LoadUpper, Machine, Multiply, MultiplyHigh, MultiplyHighSignedUnsigned,
+    MultiplyHighUnsigned, NotEqual, Operation, Or, Remainder, RemainderUnsigned, SetIfLess,
+    SetIfLessUnsigned, ShiftLeft, ShiftRight, ShiftRightSigned, Store, Subtract, SystemCall, Width,
+    WithConstant, WithRegister, Word, Xor, add, decode, execute, in_ram, read, size
+from RattleAssembly.Body use Body
+from RattleAssembly.Machine use jump_if, label, perform, ret
+use RattleAssembly.Machine as X
+from RattleAssembly.Operands use Address, Shift, imm, left, mem, reg, right, right_signed, width32, width64
+from RattleAssembly.Operations use scalar
+use RattleAssembly.Scalar as S
+from RattleAssembly.State use
+    Register, Size, r8, r9, rax, rcx, rdi, rdx, rsi, size16, size32, size64, size8
+from native.Bool use eqb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none, some
+
+-- ---- What a block does
+
+-- x86's part of the machine that Rattle has a proof for lacks division.
+abbrev pub is_translated : Operation → Bool
+is_translated Divide = false
+is_translated DivideUnsigned = false
+is_translated Remainder = false
+is_translated RemainderUnsigned = false
+is_translated _ = true
+
+abbrev pub is_aligned : ℕ → Bool
+is_aligned address = eqb (address % 4) 0
+
+-- Whether a store at this address might change the block's own code. It may say so of the three
+-- bytes before the code, too.
+abbrev pub touches : (start count address : ℕ) → Bool
+touches start count address = ltb start (address + 4) && ltb address (start + 4 * count)
+
+-- Whether the block runs this instruction. If not, it leaves before it, and the emulator goes on.
+abbrev pub ready : (start count : ℕ) → Machine → Instruction → Bool
+ready _ _ m (LoadUpper _ _) = true
+ready _ _ m (AddUpperToPc _ _) = true
+ready _ _ m (Jump _ offset) = is_aligned (add m.pc offset)
+ready _ _ m (JumpRegister _ rs1 offset) =
+    let sum = add (read m rs1) offset in is_aligned (sum - sum % 2)
+ready _ _ m (Branch _ _ _ offset) = is_aligned (add m.pc offset)
+ready _ _ m (Load width _ _ rs1 offset) = in_ram m.ram (add (read m rs1) offset) (size width)
+ready start count m (Store width rs1 _ offset) =
+    in_ram m.ram (add (read m rs1) offset) (size width)
+    && not (touches start count (add (read m rs1) offset))
+ready _ _ _ (WithConstant operation _ _ _) = is_translated operation
+ready _ _ _ (WithRegister operation _ _ _) = is_translated operation
+ready _ _ _ Fence = true
+ready _ _ _ SystemCall = false
+ready _ _ _ Breakpoint = false
+
+abbrev pub ends : Instruction → Bool
+ends (Jump _ _) = true
+ends (JumpRegister _ _ _) = true
+ends (Branch _ _ _ _) = true
+ends _ = false
+
+-- The state that the block leaves, and how many instructions it has run.
+mod _ (start count : ℕ) where
+  abbrev pub follow : (words : List ℕ) (done : ℕ) → Machine → Machine × ℕ
+  follow [] done m = (m, done)
+  follow (word ∷ rest) done m =
+      elim (decode word) as (λ _. Machine × ℕ) [
+        | none ↦ (m, done)
+        | some it ↦
+            cond (ready start count m it)
+              (cond (ends it) ((execute m it).0, done + 1)
+                (follow rest (done + 1) (execute m it).0))
+              (m, done)
+      ]
+
+-- A block answers with both the new `pc` and that number.
+abbrev pub answer : (pc done : ℕ) → ℕ
+answer pc done = pc + done * 2 ^ 32
+
+-- ---- The code
+
+abbrev pub at_offset : Register → ℕ → Address
+at_offset base offset = record { base = base; index = none; offset = offset }
+
+abbrev pub in_guest_ram : Address
+in_guest_ram = record { base = rsi; index = some (rax, size8); offset = 0 }
+
+abbrev pub do_ : S.Scalar → X.Instruction
+do_ it = perform (scalar it)
+
+abbrev pub get : Register → (guest : ℕ) → X.Instruction
+get to guest =
+    do_ (S.move size32 to (cond (eqb guest 0) (imm 0) (mem (at_offset rdi (4 * guest)))))
+
+abbrev pub put_ : (guest : ℕ) → Register → List X.Instruction
+put_ guest from = cond (eqb guest 0) [] [ do_ (S.put size32 (at_offset rdi (4 * guest)) from) ]
+
+abbrev pub constant : Register → ℕ → X.Instruction
+constant to n = do_ (S.move size64 to (imm n))
+
+-- `rax` and `rcx` give the result in `rax`.
+abbrev pub simple : S.Binary → List X.Instruction
+simple o = [ do_ (S.binary o width32 rax (reg rcx)) ]
+
+abbrev pub by_amount : Shift → List X.Instruction
+by_amount o = [ do_ (S.shift_by o width32 rax (reg rax) rcx) ]
+
+abbrev pub flag : S.Condition → List X.Instruction
+flag c = [ do_ (S.binary S.compare width32 rax (reg rcx)), constant rax 0, do_ (S.set_if c rax) ]
+
+abbrev pub widen : Register → X.Instruction
+widen r = do_ (S.move_signed size32 r (reg r))
+
+abbrev pub upper_half : List X.Instruction
+upper_half = [ do_ (S.multiply width64 rax (reg rcx)), do_ (S.shift right width64 rax 32) ]
+
+abbrev pub operate : Operation → List X.Instruction
+operate Add = simple S.plus
+operate Subtract = simple S.minus
+operate Xor = simple S.xor_bits
+operate Or = simple S.or_bits
+operate And = simple S.and_bits
+operate ShiftLeft = by_amount left
+operate ShiftRight = by_amount right
+operate ShiftRightSigned = by_amount right_signed
+operate SetIfLess = flag S.less
+operate SetIfLessUnsigned = flag S.below
+operate Multiply = [ do_ (S.multiply width32 rax (reg rcx)) ]
+operate MultiplyHigh = widen rax ∷ widen rcx ∷ upper_half
+operate MultiplyHighSignedUnsigned = widen rax ∷ upper_half
+operate MultiplyHighUnsigned = upper_half
+operate _ = []
+
+abbrev pub condition : Condition → S.Condition
+condition Equal = S.equal
+condition NotEqual = S.not_equal
+condition Less = S.less
+condition GreaterOrEqual = S.greater_or_equal
+condition LessUnsigned = S.below
+condition GreaterOrEqualUnsigned = S.above_or_equal
+
+abbrev pub narrow : Width → Size
+narrow Byte = size8
+narrow Half = size16
+narrow Word = size32
+
+abbrev pub fetch : Width → (is_signed : Bool) → X.Instruction
+fetch width true = do_ (S.move_signed (narrow width) rax (mem in_guest_ram))
+fetch width false = do_ (S.move (narrow width) rax (mem in_guest_ram))
+
+-- The distance from the start of RAM goes in `rax`. The code leaves if RAM ends too early.
+abbrev pub reach : (offset : ℕ) → Width → List X.Instruction
+reach offset width =
+    [ do_ (S.binary S.plus width32 rax (imm offset)),
+      do_ (S.binary S.minus width32 rax (imm (2 ^ 31))),
+      do_ (S.move_address rcx (at_offset rax (size width))),
+      do_ (S.binary S.compare width64 rcx (reg rdx)),
+      jump_if S.above 0 ]
+
+abbrev pub find : (rs1 offset : ℕ) → Width → List X.Instruction
+find rs1 offset width = get rax rs1 ∷ reach offset width
+
+-- One comparison settles both ends, since a number below the start wraps to a large one.
+abbrev pub avoid_code : (start count : ℕ) → List X.Instruction
+avoid_code start count =
+    [ do_ (S.move_address rcx (at_offset rax ((2 ^ 64 + 3 + 2 ^ 31 - start) % 2 ^ 64))),
+      do_ (S.binary S.compare width64 rcx (imm (4 * count + 3))),
+      jump_if S.below 0 ]
+
+-- An instruction's code. Before it, `pc` and `done` are known numbers.
+mod _ (start count : ℕ) (pc done : ℕ) where
+  abbrev pub leave : List X.Instruction
+  leave = [ constant r8 (answer pc done) ]
+
+  -- The target goes in `rax`, and the address of the next instruction in `rcx`.
+  abbrev pub aim : (offset : ℕ) → List X.Instruction
+  aim offset =
+      [ do_ (S.binary S.plus width32 rax (imm offset)),
+        do_ (S.binary S.and_bits width32 rax (imm 4294967294)),
+        do_ (S.move size32 rcx (reg rax)),
+        do_ (S.binary S.and_bits width32 rcx (imm 3)),
+        jump_if S.not_equal 0,
+        constant rcx (add pc 4) ]
+
+  abbrev pub go : List X.Instruction
+  go = [ constant r8 ((done + 1) * 2 ^ 32), do_ (S.binary S.plus width64 r8 (reg rax)) ]
+
+  -- Both answers are ready before the comparison, so there is nothing to predict.
+  abbrev pub choose : Condition → (offset : ℕ) → List X.Instruction
+  choose c offset =
+      [ constant r8 (answer (add pc 4) (done + 1)),
+        constant r9 (answer (add pc offset) (done + 1)),
+        do_ (S.binary S.compare width32 rax (reg rcx)),
+        do_ (S.move_if (condition c) width64 r8 (reg r9)) ]
+
+  abbrev pub code_of : Instruction → List X.Instruction
+  code_of (LoadUpper rd value) = constant rax value ∷ put_ rd rax
+  code_of (AddUpperToPc rd value) = constant rax (add pc value) ∷ put_ rd rax
+  code_of (Jump rd offset) =
+      constant rax (add pc 4)
+      ∷ (put_ rd rax ++ [ constant r8 (answer (add pc offset) (done + 1)) ])
+  code_of (JumpRegister rd rs1 offset) =
+      leave ++ get rax rs1 ∷ (aim offset ++ (put_ rd rcx ++ go))
+  code_of (Branch c rs1 rs2 offset) = get rax rs1 ∷ get rcx rs2 ∷ choose c offset
+  code_of (Load width is_signed rd rs1 offset) =
+      leave ++ (find rs1 offset width ++ fetch width is_signed ∷ put_ rd rax)
+  code_of (Store width rs1 rs2 offset) =
+      leave
+      ++ (find rs1 offset width
+        ++ (avoid_code start count
+          ++ get rcx rs2 ∷ [ do_ (S.put (narrow width) in_guest_ram rcx) ]))
+  code_of (WithConstant operation rd rs1 value) =
+      get rax rs1 ∷ constant rcx value ∷ (operate operation ++ put_ rd rax)
+  code_of (WithRegister operation rd rs1 rs2) =
+      get rax rs1 ∷ get rcx rs2 ∷ (operate operation ++ put_ rd rax)
+  code_of _ = []
+
+  -- Whether it's known now that the block has to leave before this instruction.
+  abbrev pub refused : Instruction → Bool
+  refused (Jump _ offset) = not (is_aligned (add pc offset))
+  refused (Branch _ _ _ offset) = not (is_aligned (add pc offset))
+  refused (WithConstant operation _ _ _) = not (is_translated operation)
+  refused (WithRegister operation _ _ _) = not (is_translated operation)
+  refused SystemCall = true
+  refused Breakpoint = true
+  refused _ = false
+
+mod _ (start count : ℕ) where
+  abbrev pub translate : (words : List ℕ) (pc done : ℕ) → List X.Instruction
+  translate [] pc done = leave start count pc done
+  translate (word ∷ rest) pc done =
+      elim (decode word) as (λ _. List X.Instruction) [
+        | none ↦ leave start count pc done
+        | some it ↦
+            cond (refused start count pc done it) (leave start count pc done)
+              (code_of start count pc done it
+                ++ cond (ends it) [] (translate rest (pc + 4) (done + 1)))
+      ]
+
+-- Every way out goes through the one label.
+abbrev pub way_out : List X.Instruction
+way_out = [ do_ (S.move size64 rax (reg r8)), ret ]
+
+abbrev pub translated : (start : ℕ) (words : List ℕ) → List X.Instruction
+translated start words = translate start (length words) words start 0 ++ label 0 ∷ way_out
+
+abbrev pub body : (start : ℕ) (words : List ℕ) → Body
+body start words = record { code = translated start words; Claims = Unit }

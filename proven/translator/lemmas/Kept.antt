@@ -1,0 +1,72 @@
+-- What any number of the rulebook's steps leaves alone, which a `State` needs after a block.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.rulebook.specs.Lemmas.Keeps use step_keeps
+from Rattle.rulebook.specs.Rulebook use
+    CalledHost, Continue, Faulted, HitBreakpoint, Machine, Outcome, machine, ram_start,
+    step
+from Rattle.translator.specs use Did, IsPlace, Sound, holds_code, steps
+from Rattle.translator.specs.Lemmas.Follow use did_is_steps
+from native.List use get_elem?, get_or, length
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+abbrev pub Kept : (before after : Machine) → Type 0
+Kept before after =
+    (get_or after.registers 0 0 ≡ get_or before.registers 0 0) × (length after.ram ≡ length before.ram)
+
+pub steps_keep : (count : ℕ) (m after : Machine) → steps count m ≡ some after → Kept m after
+steps_keep zero m after is = grind_qf (is)
+steps_keep (suc count) m after is =
+    let kept = step_keeps m in
+    let later = by_case (steps_keep count (step m).0 after) (step m).1 is in
+    (later.0 ∙ kept.zero_register, later.1 ∙ kept.ram)
+  where
+    by_case : (steps count (step m).0 ≡ some after → Kept (step m).0 after)
+        → (outcome : Outcome)
+        → elim outcome as (λ _. Option Machine) [
+          | Continue ↦ steps count (step m).0
+          | CalledHost ↦ none
+          | HitBreakpoint ↦ none
+          | Faulted _ ↦ none
+        ] ≡ some after
+        → Kept (step m).0 after
+    by_case later Continue it = later it
+    by_case _ CalledHost never = absurd grind_qf
+    by_case _ HitBreakpoint never = absurd grind_qf
+    by_case _ (Faulted _) never = absurd grind_qf
+
+each_item : (xs : List ℕ) (limit : ℕ) → 0 < limit
+    → ((index item : ℕ) → get_elem? xs index ≡ some item → item < limit)
+    → (i : ℕ) → get_or xs i 0 < limit
+each_item [] limit some_room _ i = some_room
+each_item (x ∷ xs) limit some_room each zero = each 0 x refl
+each_item (x ∷ xs) limit some_room each (suc i) =
+    each_item xs limit some_room (λ index item is. each (suc index) item is) i
+
+-- All that a caller of a block needs, from what Rattle knows of the arguments and what the block
+-- promised: it did that many of the rulebook's steps, and left a machine that a `State` can hold.
+pub block_ran : (start : ℕ) (words : List ℕ) → IsPlace start (length words)
+    → (registers ram : List ℕ)
+    → length registers ≡ 32 → ((index item : ℕ) → get_elem? registers index ≡ some item → item < 2 ^ 32)
+    → length ram ≤ 2 ^ 31 → ((index item : ℕ) → get_elem? ram index ≡ some item → item < 2 ^ 8)
+    → holds_code words (start - ram_start) ram ≡ true
+    → (result : ℕ) (registers' ram' : List ℕ) → Did start words registers ram result registers' ram'
+    → (steps (result / 2 ^ 32) (machine start registers ram)
+        ≡ some (machine (result % 2 ^ 32) registers' ram'))
+      × Kept (machine start registers ram) (machine (result % 2 ^ 32) registers' ram')
+      × result / 2 ^ 32 ≤ length words
+block_ran start words place registers ram count are_words short are_bytes holds result registers' ram' did =
+    let m = machine start registers ram in
+    let sound : Sound m = record {
+      registers = count;
+      are_words = each_item registers (2 ^ 32) omega are_words;
+      are_bytes = each_item ram (2 ^ 8) omega are_bytes;
+      addressable = short;
+    } in
+    let ran = did_is_steps start words m place sound refl holds result registers' ram' did in
+    (ran.0,
+      steps_keep (result / 2 ^ 32) m (machine (result % 2 ^ 32) registers' ram') ran.0,
+      ran.1)

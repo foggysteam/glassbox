@@ -1,0 +1,335 @@
+//! From a 32-bit word to the instruction that it encodes.
+
+use std::marker::Model;
+
+#[derive(Clone, Copy)]
+pub enum Instruction {
+    /// `lui`: put a constant in the upper 20 bits.
+    LoadUpper { rd: u32, value: u32 },
+    /// `auipc`: add such a constant to `pc`.
+    AddUpperToPc { rd: u32, value: u32 },
+    /// `jal`
+    Jump { rd: u32, offset: u32 },
+    /// `jalr`
+    JumpRegister { rd: u32, rs1: u32, offset: u32 },
+    /// `beq`, `bne`, `blt`, `bge`, `bltu`, `bgeu`
+    Branch { condition: Condition, rs1: u32, rs2: u32, offset: u32 },
+    /// `lb`, `lh`, `lw`, `lbu`, `lhu`
+    Load { width: Width, signed: bool, rd: u32, rs1: u32, offset: u32 },
+    /// `sb`, `sh`, `sw`
+    Store { width: Width, rs1: u32, rs2: u32, offset: u32 },
+    /// An operation on a register and a constant, such as `addi`.
+    WithConstant { operation: Operation, rd: u32, rs1: u32, value: u32 },
+    /// An operation on two registers, such as `add`.
+    WithRegister { operation: Operation, rd: u32, rs1: u32, rs2: u32 },
+    /// `fence` and `fence.i`. One processor that runs each instruction to its end, with no
+    /// caches, has nothing to do here.
+    Fence,
+    /// `ecall`
+    SystemCall,
+    /// `ebreak`
+    Breakpoint,
+}
+
+impl Model for Instruction {
+    ghost Value = { specs.Instruction };
+    ghost LoadUpper = { λ rd value. specs.LoadUpper rd value };
+    ghost AddUpperToPc = { λ rd value. specs.AddUpperToPc rd value };
+    ghost Jump = { λ rd offset. specs.Jump rd offset };
+    ghost JumpRegister = { λ rd rs1 offset. specs.JumpRegister rd rs1 offset };
+    ghost Branch = { λ condition rs1 rs2 offset. specs.Branch condition rs1 rs2 offset };
+    ghost Load = { λ width signed rd rs1 offset. specs.Load width signed rd rs1 offset };
+    ghost Store = { λ width rs1 rs2 offset. specs.Store width rs1 rs2 offset };
+    ghost WithConstant = { λ operation rd rs1 value. specs.WithConstant operation rd rs1 value };
+    ghost WithRegister = { λ operation rd rs1 rs2. specs.WithRegister operation rd rs1 rs2 };
+    ghost Fence = { specs.Fence };
+    ghost SystemCall = { specs.SystemCall };
+    ghost Breakpoint = { specs.Breakpoint };
+}
+
+#[derive(Clone, Copy)]
+pub enum Condition {
+    Equal,
+    NotEqual,
+    Less,
+    GreaterOrEqual,
+    LessUnsigned,
+    GreaterOrEqualUnsigned,
+}
+
+impl Model for Condition {
+    ghost Value = { specs.Condition };
+    ghost Equal = { specs.Equal };
+    ghost NotEqual = { specs.NotEqual };
+    ghost Less = { specs.Less };
+    ghost GreaterOrEqual = { specs.GreaterOrEqual };
+    ghost LessUnsigned = { specs.LessUnsigned };
+    ghost GreaterOrEqualUnsigned = { specs.GreaterOrEqualUnsigned };
+}
+
+#[derive(Clone, Copy)]
+pub enum Width {
+    Byte,
+    Half,
+    Word,
+}
+
+impl Model for Width {
+    ghost Value = { specs.Width };
+    ghost Byte = { specs.Byte };
+    ghost Half = { specs.Half };
+    ghost Word = { specs.Word };
+}
+
+#[derive(Clone, Copy)]
+pub enum Operation {
+    Add,
+    Subtract,
+    ShiftLeft,
+    SetIfLess,
+    SetIfLessUnsigned,
+    Xor,
+    ShiftRight,
+    ShiftRightSigned,
+    Or,
+    And,
+    Multiply,
+    MultiplyHigh,
+    MultiplyHighSignedUnsigned,
+    MultiplyHighUnsigned,
+    Divide,
+    DivideUnsigned,
+    Remainder,
+    RemainderUnsigned,
+}
+
+impl Model for Operation {
+    ghost Value = { specs.Operation };
+    ghost Add = { specs.Add };
+    ghost Subtract = { specs.Subtract };
+    ghost ShiftLeft = { specs.ShiftLeft };
+    ghost SetIfLess = { specs.SetIfLess };
+    ghost SetIfLessUnsigned = { specs.SetIfLessUnsigned };
+    ghost Xor = { specs.Xor };
+    ghost ShiftRight = { specs.ShiftRight };
+    ghost ShiftRightSigned = { specs.ShiftRightSigned };
+    ghost Or = { specs.Or };
+    ghost And = { specs.And };
+    ghost Multiply = { specs.Multiply };
+    ghost MultiplyHigh = { specs.MultiplyHigh };
+    ghost MultiplyHighSignedUnsigned = { specs.MultiplyHighSignedUnsigned };
+    ghost MultiplyHighUnsigned = { specs.MultiplyHighUnsigned };
+    ghost Divide = { specs.Divide };
+    ghost DivideUnsigned = { specs.DivideUnsigned };
+    ghost Remainder = { specs.Remainder };
+    ghost RemainderUnsigned = { specs.RemainderUnsigned };
+}
+
+/// The number written in `count` bits of `word`, from bit `low` up.
+fn bits(word: u32, low: u32, count: u32) -> u32
+    requires { (low < 32) × (count < 32) }
+    ensures value { result ≡ specs.bits word low count }
+    ensures bound { result < 2 ^ count }
+{
+    (word >> low) % (1 << count)
+}
+
+/// Reads the lowest `count` bits of a number as two's complement, and widens it to 32 bits.
+pub fn sign_extend(value: u32, count: u32) -> u32
+    requires { (0 < count) × (count < 32) × (value < 2 ^ count) }
+    ensures { result ≡ specs.sign_extend value count }
+{
+    if value < 1 << (count - 1) {
+        return value;
+    }
+    // Adds 2^32 - 2^count, in steps that all fit in 32 bits.
+    value + (u32::MAX - ((1 << count) - 1))
+}
+
+// ---- The manual's immediate formats: each field, times the place value of its lowest bit.
+
+fn upper(word: u32) -> u32
+    ensures { result ≡ specs.upper word }
+{
+    bits(word, 12, 20) * 4096
+}
+
+fn immediate(word: u32) -> u32
+    ensures { result ≡ specs.immediate word }
+{
+    sign_extend(bits(word, 20, 12), 12)
+}
+
+fn store_offset(word: u32) -> u32
+    ensures { result ≡ specs.store_offset word }
+{
+    sign_extend(bits(word, 25, 7) * 32 + bits(word, 7, 5), 12)
+}
+
+fn branch_offset(word: u32) -> u32
+    ensures { result ≡ specs.branch_offset word }
+{
+    let high = bits(word, 31, 1) * 4096 + bits(word, 7, 1) * 2048;
+    let low = bits(word, 25, 6) * 32 + bits(word, 8, 4) * 2;
+    sign_extend(high + low, 13)
+}
+
+fn jump_offset(word: u32) -> u32
+    ensures { result ≡ specs.jump_offset word }
+{
+    let high = bits(word, 31, 1) * 0x10_0000 + bits(word, 12, 8) * 4096;
+    let low = bits(word, 20, 1) * 2048 + bits(word, 21, 10) * 2;
+    sign_extend(high + low, 21)
+}
+
+// ---- What the function fields mean
+
+fn condition_of(funct3: u32) -> Option<Condition>
+    ensures { result ≡ specs.condition_of funct3 }
+{
+    match funct3 {
+        0 => Some(Condition::Equal),
+        1 => Some(Condition::NotEqual),
+        4 => Some(Condition::Less),
+        5 => Some(Condition::GreaterOrEqual),
+        6 => Some(Condition::LessUnsigned),
+        7 => Some(Condition::GreaterOrEqualUnsigned),
+        _ => None,
+    }
+}
+
+/// How much to load, and whether to extend its sign.
+fn load_of(funct3: u32) -> Option<(Width, bool)>
+    ensures { result ≡ specs.load_of funct3 }
+{
+    match funct3 {
+        0 => Some((Width::Byte, true)),
+        1 => Some((Width::Half, true)),
+        2 => Some((Width::Word, true)),
+        4 => Some((Width::Byte, false)),
+        5 => Some((Width::Half, false)),
+        _ => None,
+    }
+}
+
+fn store_of(funct3: u32) -> Option<Width>
+    ensures { result ≡ specs.store_of funct3 }
+{
+    match funct3 {
+        0 => Some(Width::Byte),
+        1 => Some(Width::Half),
+        2 => Some(Width::Word),
+        _ => None,
+    }
+}
+
+/// The operations that have a form with a constant, apart from the shifts.
+fn plain_operation_of(funct3: u32) -> Option<Operation>
+    ensures { result ≡ specs.plain_operation_of funct3 }
+{
+    match funct3 {
+        0 => Some(Operation::Add),
+        2 => Some(Operation::SetIfLess),
+        3 => Some(Operation::SetIfLessUnsigned),
+        4 => Some(Operation::Xor),
+        6 => Some(Operation::Or),
+        7 => Some(Operation::And),
+        _ => None,
+    }
+}
+
+fn shift_of(funct7: u32, funct3: u32) -> Option<Operation>
+    ensures { result ≡ specs.shift_of funct7 funct3 }
+{
+    match (funct7, funct3) {
+        (0, 1) => Some(Operation::ShiftLeft),
+        (0, 5) => Some(Operation::ShiftRight),
+        (32, 5) => Some(Operation::ShiftRightSigned),
+        _ => None,
+    }
+}
+
+fn long_operation_of(funct3: u32) -> Operation
+    ensures { result ≡ specs.long_operation_of funct3 }
+{
+    match funct3 {
+        0 => Operation::Multiply,
+        1 => Operation::MultiplyHigh,
+        2 => Operation::MultiplyHighSignedUnsigned,
+        3 => Operation::MultiplyHighUnsigned,
+        4 => Operation::Divide,
+        5 => Operation::DivideUnsigned,
+        6 => Operation::Remainder,
+        _ => Operation::RemainderUnsigned,
+    }
+}
+
+fn operation_of(funct7: u32, funct3: u32) -> Option<Operation>
+    ensures { result ≡ specs.operation_of funct7 funct3 }
+{
+    if funct7 == 1 {
+        return Some(long_operation_of(funct3));
+    }
+    if funct7 == 32 && funct3 == 0 {
+        return Some(Operation::Subtract);
+    }
+    if let Some(shift) = shift_of(funct7, funct3) {
+        return Some(shift);
+    }
+    if funct7 == 0 { plain_operation_of(funct3) } else { None }
+}
+
+/// `None` if the word is not an RV32IM instruction.
+pub fn decode(word: u32) -> Option<Instruction>
+    ensures { result ≡ specs.decode word }
+{
+    let rd = bits(word, 7, 5);
+    let funct3 = bits(word, 12, 3);
+    let rs1 = bits(word, 15, 5);
+    let rs2 = bits(word, 20, 5);
+    let funct7 = bits(word, 25, 7);
+
+    match bits(word, 0, 7) {
+        0b0110111 => Some(Instruction::LoadUpper { rd, value: upper(word) }),
+        0b0010111 => Some(Instruction::AddUpperToPc { rd, value: upper(word) }),
+        0b1101111 => Some(Instruction::Jump { rd, offset: jump_offset(word) }),
+        0b1100111 => {
+            if funct3 != 0 {
+                return None;
+            }
+            Some(Instruction::JumpRegister { rd, rs1, offset: immediate(word) })
+        }
+        0b1100011 => {
+            let Some(condition) = condition_of(funct3) else { return None };
+            Some(Instruction::Branch { condition, rs1, rs2, offset: branch_offset(word) })
+        }
+        0b0000011 => {
+            let Some((width, signed)) = load_of(funct3) else { return None };
+            Some(Instruction::Load { width, signed, rd, rs1, offset: immediate(word) })
+        }
+        0b0100011 => {
+            let Some(width) = store_of(funct3) else { return None };
+            Some(Instruction::Store { width, rs1, rs2, offset: store_offset(word) })
+        }
+        0b0010011 => {
+            // A shift's constant is only 5 bits long, and the 7 above it say which shift it is.
+            if let Some(operation) = shift_of(funct7, funct3) {
+                return Some(Instruction::WithConstant { operation, rd, rs1, value: rs2 });
+            }
+            let Some(operation) = plain_operation_of(funct3) else { return None };
+            Some(Instruction::WithConstant { operation, rd, rs1, value: immediate(word) })
+        }
+        0b0110011 => {
+            let Some(operation) = operation_of(funct7, funct3) else { return None };
+            Some(Instruction::WithRegister { operation, rd, rs1, rs2 })
+        }
+        // The manual says to ignore the other fields of a fence.
+        0b0001111 => if funct3 < 2 { Some(Instruction::Fence) } else { None },
+        0b1110011 => match word {
+            0x0000_0073 => Some(Instruction::SystemCall),
+            0x0010_0073 => Some(Instruction::Breakpoint),
+            _ => None,
+        },
+        _ => None,
+    }
+}

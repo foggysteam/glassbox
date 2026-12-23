@@ -1,0 +1,47 @@
+//! Runs a game from one picture to the next.
+
+use rulebook::{Outcome, State};
+use runner::host::{Event, answer, part};
+
+/// A game that computes for longer than this without a picture is taken to be stuck. Doom does a
+/// lot of work before its first one.
+pub const FUEL: u64 = 2_000_000_000;
+
+/// The most bytes of text that are kept for one picture
+const MOST_TEXT: usize = 0x10_0000;
+
+/// Runs a game up to its next picture, which it answers with these keys, or to its end. What the
+/// game prints on the way is added to `text`.
+pub fn advance(state: &mut State, keys: u32, text: &mut Vec<u8>) -> Event
+    ensures { (state.new, result) ≡ specs.advance specs.fuel state.old keys }
+{
+    let mut left = FUEL;
+    while left > 0 {
+        // Proven machine code, where there is some, does the same as that many steps.
+        if left >= blocks::LONGEST {
+            let ran = blocks::leap(state);
+            if ran > 0 {
+                left -= ran;
+                continue;
+            }
+        }
+        left -= 1;
+        match machine::step(state) {
+            Outcome::Continue => {}
+            Outcome::SystemCall => match answer(state, keys) {
+                None => {}
+                Some(Event::Print { start, count }) => {
+                    if text.len() < MOST_TEXT && count < MOST_TEXT {
+                        if let Some(bytes) = part(&state.ram, start, count) {
+                            text.extend_from_slice(bytes);
+                        }
+                    }
+                }
+                Some(event) => return event,
+            },
+            Outcome::Breakpoint => return Event::Breakpoint,
+            Outcome::Fault(fault) => return Event::Fault(fault),
+        }
+    }
+    Event::OutOfTime
+}

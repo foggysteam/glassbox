@@ -1,0 +1,66 @@
+-- What a block of translated code does, in the rulebook's terms.
+
+pub mod Translate
+pub from Translate use *
+pub mod Lemmas
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.rulebook.specs.Rulebook use
+    CalledHost, Continue, Faulted, HitBreakpoint, Machine, Word, decode, ram_start, step, value_at
+from native.Bool use eqb, leb
+from native.List use get_or, length
+from std.Bool use Bool, cond, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- This many of the rulebook's steps, if none of them stops the machine.
+abbrev pub steps : (count : ℕ) → Machine → Option Machine
+steps zero m = some m
+steps (suc count) m =
+    elim (step m).1 as (λ _. Option Machine) [
+      | Continue ↦ steps count (step m).0
+      | CalledHost ↦ none
+      | HitBreakpoint ↦ none
+      | Faulted _ ↦ none
+    ]
+
+-- Whether RAM holds these words from here on. A block runs only where it does.
+abbrev pub holds_code : (words : List ℕ) (at : ℕ) (ram : List ℕ) → Bool
+holds_code [] _ _ = true
+holds_code (word ∷ rest) at ram =
+    leb (at + 4) (length ram) && (eqb (value_at ram at Word) word && holds_code rest (at + 4) ram)
+
+-- What is so of every machine whose registers are 32-bit numbers and whose RAM is made of bytes.
+pub record Sound (m : Machine) : Type 0 where
+  pub registers : length m.registers ≡ 32
+  pub are_words : (r : ℕ) → get_or m.registers r 0 < 2 ^ 32
+  pub are_bytes : (i : ℕ) → get_or m.ram i 0 < 2 ^ 8
+  pub addressable : length m.ram ≤ 2 ^ 31
+
+-- Where a block may lie
+abbrev pub IsPlace : (start count : ℕ) → Type 0
+IsPlace start count = (start % 4 ≡ 0) × ram_start ≤ start × start + 4 * count < 2 ^ 32
+
+-- What a block promises: the whole state, and how far it got.
+abbrev pub Did : (start : ℕ) (words registers ram : List ℕ) (result : ℕ)
+    (registers' ram' : List ℕ) → Type 0
+Did start words registers ram result registers' ram' =
+    let after = follow start (length words) words 0
+        (record { pc = start; registers = registers; ram = ram }) in
+    (result ≡ answer after.0.pc after.1) × (registers' ≡ after.0.registers) × (ram' ≡ after.0.ram)
+
+abbrev pub when : (holds ends : Bool) → Option Bool
+when holds ends = cond holds (some ends) none
+
+-- What the block does with this word: `none` if it leaves, or else whether the word ends it.
+abbrev pub plan : (start count word : ℕ) → Machine → Option Bool
+plan start count word m =
+    elim (decode word) as (λ _. Option Bool) [
+      | none ↦ none
+      | some it ↦ cond (ready start count m it) (some (ends it)) none
+    ]
+
+-- The same machine with another `pc`
+abbrev pub machine_at : (pc : ℕ) → Machine → Machine
+machine_at pc m = record { pc = pc; registers = m.registers; ram = m.ram }

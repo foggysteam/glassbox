@@ -1,0 +1,52 @@
+-- What the loops in `src/lib.rt` keep true, one word at a time.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌
+from Rattle.rulebook.specs.Rulebook use Machine, Word, run_word, value_at
+from Rattle.translator.specs use follow, holds_code, plan
+from native.Bool use eqb, leb
+from native.List use drop, get_elem?, length
+from std.Bool use Bool, cond, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+next_at : (words : List ℕ) (i word : ℕ) → get_elem? words i ≡ some word
+    → drop i words ≡ word ∷ drop (suc i) words
+next_at [] i word never = absurd grind_qf
+next_at (it ∷ words) zero word is = grind_qf (is)
+next_at (it ∷ words) (suc i) word is = next_at words i word is
+
+-- The words from here on are this one and the rest.
+pub drop_at : (words : List ℕ) (i word : ℕ) → get_elem? words i ≡ some word
+    → drop i words ≡ word ∷ drop (i + 1) words
+drop_at words i word is =
+    let same : suc i ≡ i + 1 = omega in
+    next_at words i word is ∙ ap (λ n. word ∷ drop n words) same
+
+pub drop_all : (words : List ℕ) (i : ℕ) → length words ≡ i → drop i words ≡ []
+drop_all [] zero _ = refl
+drop_all [] (suc i) _ = refl
+drop_all (it ∷ words) zero never = absurd omega
+drop_all (it ∷ words) (suc i) is = drop_all words i omega
+
+-- A block that goes on runs the word as the rulebook does.
+pub follow_runs : (start count word done : ℕ) (rest : List ℕ) (m : Machine) (is_end : Bool)
+    → plan start count word m ≡ some is_end
+    → follow start count (word ∷ rest) done m
+      ≡ cond is_end ((run_word m word).0, done + 1) (follow start count rest (done + 1) (run_word m word).0)
+follow_runs start count word done rest m is_end is = grind_qf (is)
+
+pub follow_leaves : (start count word done : ℕ) (rest : List ℕ) (m : Machine)
+    → plan start count word m ≡ none → follow start count (word ∷ rest) done m ≡ (m, done)
+follow_leaves start count word done rest m is = grind_qf (is)
+
+-- RAM holds the words from here on if it holds this one and the rest.
+pub holds_next : (words : List ℕ) (i word at : ℕ) (ram : List ℕ) → get_elem? words i ≡ some word
+    → holds_code (drop i words) (at + 4 * i) ram
+      ≡ (leb (at + 4 * i + 4) (length ram) && (eqb (value_at ram (at + 4 * i) Word) word
+          && holds_code (drop (i + 1) words) (at + 4 * (i + 1)) ram))
+holds_next words i word at ram is =
+    let same : at + 4 * i + 4 ≡ at + 4 * (i + 1) = omega in
+    ap (λ all. holds_code all (at + 4 * i) ram) (drop_at words i word is)
+    ∙ ap (λ next. leb (at + 4 * i + 4) (length ram) && (eqb (value_at ram (at + 4 * i) Word) word
+          && holds_code (drop (i + 1) words) next ram)) same

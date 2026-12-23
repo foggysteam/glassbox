@@ -1,0 +1,175 @@
+-- What the default tactic leaves open. It proves the rest.
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+from Prim.Native.Nat use ◌+◌
+from Rattle.core.specs.Lemmas.Auto use with_elements
+use Rattle.rewind.crate.needs as needs
+from Rattle.rewind.specs use advance, fuel, restored_ram
+from Rattle.rewind.specs.Lemmas.Code use
+    adds_page, all_pages, fuel_is, one_page, restores_page
+from Rattle.rewind.specs.Lemmas.Recording use
+    Sound_tape, all_of, forgets, grows, inside, removed, replays, restored_size, same_size, snaps
+from Rattle.rewind.specs.Lemmas.Replay use advance_keeps, leap_is_exact, taken_right
+from native.List use drop, take
+from std.List use []
+from std.Logic use inl, inr
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+-- ---- `advance`
+
+pub play-advance-loop-left-init {𝓁} : needs.play-advance-loop-left-init-goal {𝓁}
+play-advance-loop-left-init known =
+    ap (λ left. advance left known.args.state.old known.args.keys) (sym fuel_is)
+
+pub play-advance-loop-left-preserved {𝓁} : needs.play-advance-loop-left-preserved-goal {𝓁}
+play-advance-loop-left-preserved known =
+    let whole : known.leap-ran.result + known.left.result ≡ known.loop-left.left = grind in
+    sym (leap_is_exact known.leap-ran.result known.left.result known.loop-left.state
+        known.borrow-leap.new known.args.keys known.leap-ran.ensures.runs)
+      ∙ ap (λ left. advance left known.loop-left.state known.args.keys) whole
+      ∙ known.loop-left.invariant
+
+-- ---- Snapshots
+
+pub snapshot-take-loop-new-preserved {𝓁} : needs.snapshot-take-loop-new-preserved-goal {𝓁}
+snapshot-take-loop-new-preserved known =
+    let old = known.loop-new.old.now in
+    let new = known.loop-new.new.now in
+    let old_page = one_page old known.if-len-lt4096.size
+        (elim known.if-len-lt4096.branch [
+          | inl way ↦ inl (grind, grind)
+          | inr way ↦ inr way.size-is
+        ]) in
+    let old_is : known.split_at-old_page.result.1.now ≡ drop 4096 old =
+        known.split_at-old_page.ensures.rest ∙ old_page.1 in
+    let new_page = one_page new known.if-len-lt4096.size
+        (elim known.if-len-lt4096.branch [
+          | inl way ↦ inl (grind, grind)
+          | inr way ↦ inr way.size-is
+        ]) in
+    let new_is : known.split_at-new_page.result.1.now ≡ drop 4096 new =
+        known.split_at-new_page.ensures.rest ∙ new_page.1 in
+    let next = adds_page known.loop-new.pages known.args.start.now.ram known.args.now.now.ram old new
+        known.if-eq.value known.loop-new.invariant.1
+        (elim known.if-eq.branch [
+          | inl way ↦ grind (old_page.0, new_page.0, known.split_at-old_page.ensures.front,
+              known.split_at-new_page.ensures.front, with_elements)
+          | inr way ↦ grind (new_page.0, known.split_at-new_page.ensures.front, with_elements)
+        ]) in
+    (grind (with_elements),
+      λ rest others. grind (next rest, others, old_is, new_is, known.push.ensures.value))
+
+pub snapshot-take-returns-clause-same_ram {𝓁} : needs.snapshot-take-returns-clause-same_ram-goal {𝓁}
+snapshot-take-returns-clause-same_ram known =
+    all_pages known.loop-new.pages known.args.start.now.ram known.args.now.now.ram
+      (known.loop-new.invariant.1 [] (grind (with_elements)))
+
+pub snapshot-restore-loop-index-preserved {𝓁} : needs.snapshot-restore-loop-index-preserved-goal {𝓁}
+snapshot-restore-loop-index-preserved known =
+    let old = known.loop-index.old.now in
+    let old_page = one_page old known.if-len-lt4096.size
+        (elim known.if-len-lt4096.branch [
+          | inl way ↦ inl (grind, grind)
+          | inr way ↦ inr way.size-is
+        ]) in
+    let old_is : known.split_at-old_page.result.1.now ≡ drop 4096 old =
+        known.split_at-old_page.ensures.rest ∙ old_page.1 in
+    let next = restores_page known.args.snapshot.now.pages known.loop-index.ram old
+        (restored_ram known.args.snapshot.now.pages known.args.start.now.ram) known.loop-index.index
+        known.element-value.value (grind) known.loop-index.invariant.1 in
+    elim known.match-deref.branch [
+      | inl way ↦ grind (next, old_is, with_elements)
+      | inr way ↦ grind (next, old_is, old_page.0, with_elements)
+    ]
+
+-- ---- The recording
+
+pub tape-impl-Tape-record-invariant_of-self {𝓁} : needs.tape-impl-Tape-record-invariant_of-self-goal {𝓁}
+tape-impl-Tape-record-invariant_of-self known =
+    let sound : Sound_tape fuel known.if-position-len.self-start known.if-position-len.self-keys
+          known.if-position-len.self-snapshots known.if-position-len.self-position
+          known.if-position-len.self-state = record {
+        within = known.invariant_of-self.within;
+        played = known.invariant_of-self.played;
+        right = known.invariant_of-self.right;
+    } in
+    let next = grows fuel known.if-position-len.self-start known.if-position-len.self-keys
+        known.if-position-len.self-snapshots known.if-position-len.self-position
+        known.if-position-len.self-state known.args.keys sound (grind (with_elements)) in
+    grind (next.within, next.played, next.right)
+
+pub tape-impl-Tape-record-take-requires {𝓁} : needs.tape-impl-Tape-record-take-requires-goal {𝓁}
+tape-impl-Tape-record-take-requires known =
+    elim known.if-len-ge64.branch [
+      | inl way ↦ grind (same_size fuel way.borrow-thin_out.new.start way.borrow-thin_out.new.state
+          (take way.borrow-thin_out.new.position way.borrow-thin_out.new.keys)
+          way.ranges-returned-self.self-invariant.played)
+      | inr way ↦ grind (same_size, advance_keeps)
+    ]
+
+pub tape-impl-Tape-record-invariant_of-self-2 {𝓁} : needs.tape-impl-Tape-record-invariant_of-self-2-goal {𝓁}
+tape-impl-Tape-record-invariant_of-self-2 known =
+    let sound : Sound_tape fuel known.if-position-len.self-start known.if-position-len.self-keys
+          known.if-position-len.self-snapshots known.if-position-len.self-position
+          known.if-position-len.self-state = record {
+        within = known.invariant_of-self.within;
+        played = known.invariant_of-self.played;
+        right = known.invariant_of-self.right;
+    } in
+    let next = grows fuel known.if-position-len.self-start known.if-position-len.self-keys
+        known.if-position-len.self-snapshots known.if-position-len.self-position
+        known.if-position-len.self-state known.args.keys sound (grind (with_elements)) in
+    elim known.after-if-position-eq0.branch [
+      | inl way ↦
+          let kept : Sound_tape fuel way.if-len-ge64.self-start way.if-len-ge64.self-keys
+                way.if-len-ge64.self-snapshots way.if-len-ge64.self-position
+                way.if-len-ge64.self-state = record {
+              within = grind (next.within);
+              played = grind (next.played);
+              right = λ i it is. grind (next.right i it);
+          } in
+          let right = taken_right fuel way.if-len-ge64.self-start way.if-len-ge64.self-state
+              way.if-len-ge64.self-keys way.take.result (grind (kept.within)) (grind (kept.played))
+              (grind) (grind) way.take.ensures.same_ram in
+          let more = snaps fuel way.if-len-ge64.self-start way.if-len-ge64.self-keys
+              way.if-len-ge64.self-snapshots way.if-len-ge64.self-position
+              way.if-len-ge64.self-state way.take.result kept right in
+          grind (more.within, more.played, more.right)
+      | inr way ↦ grind (next.within, next.played, next.right)
+    ]
+
+pub tape-impl-Tape-record-returns-clause-adds {𝓁} : needs.tape-impl-Tape-record-returns-clause-adds-goal {𝓁}
+tape-impl-Tape-record-returns-clause-adds known =
+    grind (all_of known.args.self.old.keys known.args.self.old.position, with_elements)
+
+pub tape-impl-Tape-go_to-restore-state-requires {𝓁} : needs.tape-impl-Tape-go_to-restore-state-requires-goal {𝓁}
+tape-impl-Tape-go_to-restore-state-requires known =
+    let right = known.ranges.self-invariant.right known.in-Some.field-0 known.element-value.value
+        (grind) in
+    grind (restored_size fuel known.args.self.old.start known.args.self.old.keys
+      known.element-value.value right, with_elements)
+
+pub tape-impl-Tape-go_to-loop-self-preserved {𝓁} : needs.tape-impl-Tape-go_to-loop-self-preserved-goal {𝓁}
+tape-impl-Tape-go_to-loop-self-preserved known =
+    let next = replays fuel known.args.self.old.start known.loop-self.self-state
+        known.borrow-advance.new known.args.self.old.keys known.loop-self.self-position
+        known.element-value.value (grind) (grind) (grind) (grind) in
+    grind (next)
+
+pub tape-impl-Tape-forget_later-loop-index-preserved {𝓁} : needs.tape-impl-Tape-forget_later-loop-index-preserved-goal {𝓁}
+tape-impl-Tape-forget_later-loop-index-preserved known = grind (removed)
+
+pub tape-impl-Tape-forget_later-invariant_of-self {𝓁} : needs.tape-impl-Tape-forget_later-invariant_of-self-goal {𝓁}
+tape-impl-Tape-forget_later-invariant_of-self known =
+    let next = forgets fuel known.args.self.old.start known.args.self.old.keys
+        known.loop-index.self-snapshots known.args.self.old.position known.args.self.old.state
+        known.ranges.self-invariant.within known.ranges.self-invariant.played
+        (λ i it is. grind (known.loop-index.invariant i it is, inside known.loop-index.self-snapshots i it is, with_elements)) in
+    grind (next.within, next.played, next.right)
+
+pub tape-impl-Tape-thin_out-loop-index-preserved {𝓁} : needs.tape-impl-Tape-thin_out-loop-index-preserved-goal {𝓁}
+tape-impl-Tape-thin_out-loop-index-preserved known = grind (removed)

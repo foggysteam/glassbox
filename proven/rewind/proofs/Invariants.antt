@@ -1,0 +1,72 @@
+-- What each loop keeps true.
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌≤◌, ◌<◌
+from Rattle.rewind.crate.given use
+    play-advance-given, snapshot-restore-given, snapshot-take-given,
+    tape-impl-Tape-forget_later-given, tape-impl-Tape-go_to-given, tape-impl-Tape-thin_out-given
+from Rattle.rewind.specs use Right, Snapshot, advance, fuel, picture_after, play, restored_ram
+from Rattle.rewind.specs.Lemmas.Code use FromHere, Left
+from native.List use drop, get_elem?, length, take
+from std.List use ◌++◌
+from std.Option use none, some
+from std.Path use ◌≡◌
+
+-- What is left of the picture is all of it, from the machine it began with.
+abbrev pub play-advance {𝓁} : play-advance-given {𝓁, _}
+play-advance = record {
+  loop-left = λ now.
+      advance now.left now.state.old now.keys ≡ advance fuel now.args.state.old now.args.keys;
+  loop-left-measure = λ now. now.left;
+}
+
+abbrev pub snapshot-take {𝓁} : snapshot-take-given {𝓁, _}
+snapshot-take = record {
+  loop-new = λ now.
+      (length now.old.now ≡ length now.new.now)
+      × Left now.pages now.start.now.ram now.now.now.ram now.old.now now.new.now;
+  loop-new-measure = λ now. length now.new;
+}
+
+abbrev pub snapshot-restore {𝓁} : snapshot-restore-given {𝓁, _}
+snapshot-restore = record {
+  loop-index = λ now.
+      (now.index ≤ length now.snapshot.now.pages)
+      × (now.ram ++ restored_ram (drop now.index now.snapshot.now.pages) now.old.now
+          ≡ restored_ram now.snapshot.now.pages now.start.now.ram);
+  loop-index-measure = λ now. length now.snapshot.pages - now.index;
+}
+
+abbrev pub tape-impl-Tape-go_to {𝓁} : tape-impl-Tape-go_to-given {𝓁, _}
+tape-impl-Tape-go_to = record {
+  loop-index = λ now. FromHere now.self.old.snapshots now.count now.from now.best;
+  loop-index-measure = λ now. length now.self.snapshots - now.index;
+  loop-self = λ now.
+      (now.self.old.start ≡ now.args.self.old.start)
+      × (now.self.old.keys ≡ now.args.self.old.keys)
+      × (now.self.old.position ≤ now.count)
+      × (now.self.old.state
+          ≡ play fuel now.self.old.start (take now.self.old.position now.self.old.keys))
+      × (now.self.old.position ≡ now.count
+          → now.self.old.last ≡ some (picture_after fuel now.self.old.start now.self.old.keys (now.count - 1)));
+  loop-self-measure = λ now. now.count - now.self.position;
+}
+
+abbrev pub tape-impl-Tape-forget_later {𝓁} : tape-impl-Tape-forget_later-given {𝓁, _}
+tape-impl-Tape-forget_later = record {
+  loop-index = λ now.
+      (i : ℕ) (it : Snapshot) → get_elem? now.self.old.snapshots i ≡ some it
+        → Right fuel now.args.self.old.start now.args.self.old.keys it
+          × (i < now.index → it.count ≤ now.args.self.old.position);
+  loop-index-measure = λ now. length now.self.snapshots - now.index;
+}
+
+abbrev pub tape-impl-Tape-thin_out {𝓁} : tape-impl-Tape-thin_out-given {𝓁, _}
+tape-impl-Tape-thin_out = record {
+  loop-index = λ now.
+      (i : ℕ) (it : Snapshot) → get_elem? now.self.old.snapshots i ≡ some it
+        → Right fuel now.args.self.old.start now.args.self.old.keys it;
+  loop-index-measure = λ now. 16 - now.index;
+}

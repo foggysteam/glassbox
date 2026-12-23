@@ -1,0 +1,99 @@
+-- What the default tactic leaves open. It proves the rest.
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use None, ◌+◌
+from std.Option use some
+from std.Path use ◌≡◌
+from native.List use drop, get_elem?, get_or, length
+from std.Bool use false, true
+from std.Logic use inl, inr
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+from Rattle.core.specs.Lemmas.Auto use with_elements
+from Rattle.machine.specs.Lemmas.Masks use opcode_is
+from Rattle.machine.specs.Lemmas.Memory use even_is, fits_is, misaligned_is, word_is
+from Rattle.rulebook.specs.Lemmas.Keeps use run_word_keeps
+from Rattle.rulebook.specs.Rulebook use machine
+use Rattle.translator.crate.needs as needs
+from Rattle.translator.specs.Lemmas.Code use drop_all, drop_at, follow_leaves, follow_runs, holds_next
+
+-- ---- `follow`
+
+pub follow-loop-done-preserved {𝓁} : needs.follow-loop-done-preserved-goal {𝓁}
+follow-loop-done-preserved known =
+    let words = known.args.words.now in
+    let word = known.element-words.value in
+    let done = known.loop-done.done in
+    let m = machine known.loop-done.pc known.loop-done.registers known.loop-done.ram in
+    let keeps = run_word_keeps m word in
+    grind (drop_at words done word known.element-words.is,
+        follow_runs known.args.start (length words) word done (drop (done + 1) words) m false,
+        known.plan-ends.ensures.value known.loop-done.ram, keeps.zero_register, keeps.ram)
+
+pub follow-returns {𝓁} : needs.follow-returns-goal {𝓁}
+follow-returns known =
+    let words = known.args.words.now in
+    let done = known.loop-done.done in
+    let start = known.args.start in
+    let m = machine known.loop-done.pc known.loop-done.registers known.loop-done.ram in
+    elim known.after-loop-done.branch [
+      | inl way ↦
+          grind (drop_at words done way.element-words.value way.element-words.is,
+              follow_leaves start (length words) way.element-words.value done (drop (done + 1) words) m,
+              way.plan-ends.ensures.value known.loop-done.ram)
+      | inr (inl way) ↦
+          grind (drop_at words done way.element-words.value way.element-words.is,
+              follow_runs start (length words) way.element-words.value done (drop (done + 1) words) m true,
+              way.plan-ends.ensures.value known.loop-done.ram)
+      | inr (inr way) ↦ grind (drop_all words done)
+    ]
+
+-- ---- `plan`
+
+pub plan-returns-then-funct3-ne0 {𝓁} : needs.plan-returns-then-funct3-ne0-goal {𝓁}
+plan-returns-then-funct3-ne0 known = λ bytes same.
+    grind (opcode_is known.args.word, fits_is bytes, misaligned_is, even_is)
+
+pub plan-returns-then-funct3-eq3 {𝓁} : needs.plan-returns-then-funct3-eq3-goal {𝓁}
+plan-returns-then-funct3-eq3 known = λ bytes same.
+    grind (opcode_is known.args.word, fits_is bytes, misaligned_is, even_is)
+
+pub plan-returns-in_default {𝓁} : needs.plan-returns-in_default-goal {𝓁}
+plan-returns-in_default known = λ bytes same.
+    grind (opcode_is known.args.word, fits_is bytes, misaligned_is, even_is)
+
+pub plan-returns-in_default-2 {𝓁} : needs.plan-returns-in_default-2-goal {𝓁}
+plan-returns-in_default-2 known = λ bytes same.
+    grind (opcode_is known.args.word, fits_is bytes, misaligned_is, even_is)
+
+pub plan-returns {𝓁} : needs.plan-returns-goal {𝓁}
+plan-returns known = λ bytes same.
+    grind (opcode_is known.args.word, fits_is bytes, misaligned_is, even_is)
+
+pub end_at-returns {𝓁} : needs.end_at-returns-goal {𝓁}
+end_at-returns known = grind (misaligned_is known.args.target)
+
+-- ---- `holds_code`
+
+pub holds_code-returns-then-len-lt4 {𝓁} : needs.holds_code-returns-then-len-lt4-goal {𝓁}
+holds_code-returns-then-len-lt4 known =
+    let words = known.args.words.now in
+    let index = known.loop-index.index in
+    let word = get_or words index 0 in
+    let is : get_elem? words index ≡ some word = grind (with_elements) in
+    grind (holds_next words index word known.args.at known.args.ram.now is)
+
+pub holds_code-returns-then-word-words {𝓁} : needs.holds_code-returns-then-word-words-goal {𝓁}
+holds_code-returns-then-word-words known =
+    let word = known.element-words.value in
+    grind (with_elements, word_is, holds_next known.args.words.now known.loop-index.index word
+        known.args.at known.args.ram.now known.element-words.is)
+
+pub holds_code-loop-index-preserved {𝓁} : needs.holds_code-loop-index-preserved-goal {𝓁}
+holds_code-loop-index-preserved known =
+    let word = known.element-words.value in
+    grind (with_elements, word_is, holds_next known.args.words.now known.loop-index.index word
+        known.args.at known.args.ram.now known.element-words.is)

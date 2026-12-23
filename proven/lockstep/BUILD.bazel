@@ -1,0 +1,20 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# Only tests, so their own code is left unproved.
+rattle_library(
+    name = "lockstep",
+    const_eval = True,
+    proved = False,
+    deps = [
+        "//machine",
+        "//rulebook",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "lockstep_test",
+    const_eval = True,
+    crate = ":lockstep",
+    proved = False,
+)

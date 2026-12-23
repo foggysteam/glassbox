@@ -1,0 +1,65 @@
+-- Addresses, and the bytes at them.
+
+from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleIntegers.Integer use difference, modulo, pos
+from Rattle.machine.specs use fits
+from Rattle.machine.specs.Lemmas.Masks use masked
+from Rattle.rulebook.specs.Rulebook use Half, Word, in_ram, ram_start, sign_extend, value_at
+from native.Bits use bit_and-two-pow-sub-one
+from native.Bool use ltb
+from native.List use get_or, length
+from std.Bool use cond
+from std.List use List
+from std.Path use ◌≡◌
+
+-- address.wrapping_sub(RAM_START)
+abbrev pub offset : (address : ℕ) → ℕ
+offset address = (address + 2 ^ 32 - 2 ^ 31) % 2 ^ 32
+
+-- pc & 3
+pub misaligned_is : (address : ℕ) → bit_and address 3 ≡ address % 4
+misaligned_is address = bit_and-two-pow-sub-one 2 address
+
+-- sum & !1
+pub even_is : (sum : ℕ) → sum < 2 ^ 32 → bit_and sum 4294967294 ≡ sum - sum % 2
+even_is sum small = grind_qf (masked sum 1 31)
+
+-- An address below RAM wraps to an offset that no RAM is long enough for.
+pub fits_is : (ram : List ℕ) (address count : ℕ)
+    → address < 2 ^ 32 → 0 < count → length ram ≤ 2 ^ 31
+    → fits (offset address) count (length ram) ≡ in_ram ram address count
+fits_is ram address count small some_bytes addressable = grind_qf
+
+pub offset_is : (address : ℕ) → address < 2 ^ 32 → ram_start ≤ address
+    → offset address ≡ address - ram_start
+offset_is address small inside = omega
+
+-- from_le_bytes, on two bytes and on four
+pub half_is : (ram : List ℕ) (at : ℕ)
+    → get_or ram at 0 + 256 * (get_or ram (at + 1) 0 + 256 * 0) ≡ value_at ram at Half
+half_is ram at = omega
+
+pub word_is : (ram : List ℕ) (at : ℕ)
+    → get_or ram at 0
+        + 256 * (get_or ram (at + 1) 0
+          + 256 * (get_or ram (at + 2) 0 + 256 * (get_or ram (at + 3) 0 + 256 * 0)))
+      ≡ value_at ram at Word
+word_is ram at = omega
+
+-- to_le_bytes divides by 256 again and again, and the rulebook by one power of two.
+pub third_byte_is : (value : ℕ) → value / 256 / 256 % 256 ≡ value / 2 ^ 16 % 2 ^ 8
+third_byte_is value = omega
+
+pub fourth_byte_is : (value : ℕ) → value / 256 / 256 / 256 % 256 ≡ value / 2 ^ 24 % 2 ^ 8
+fourth_byte_is value = omega
+
+-- i32::from(byte.cast_signed()).cast_unsigned(), and the same of a half
+pub widened_byte_is : (value : ℕ) → value < 2 ^ 8
+    → modulo (cond (ltb value (2 ^ 7)) (pos value) (difference value (2 ^ 8))) (2 ^ 32)
+      ≡ sign_extend value 8
+widened_byte_is value small = grind_qf
+
+pub widened_half_is : (value : ℕ) → value < 2 ^ 16
+    → modulo (cond (ltb value (2 ^ 15)) (pos value) (difference value (2 ^ 16))) (2 ^ 32)
+      ≡ sign_extend value 16
+widened_half_is value small = grind_qf

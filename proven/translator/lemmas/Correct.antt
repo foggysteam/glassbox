@@ -1,0 +1,924 @@
+-- The x86 code of a block computes `follow`. So with `block_is_steps`, it does what the rulebook does.
+--
+-- Each lemma takes a piece of the code and whatever comes after it, and asks for what is left to
+-- show of the rest. x86 is Rattle's own definition, `RattleAssembly`.
+
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleAssembly.Body use Argument, Implements, IsValid, passed, unique, unique_slice, unsigned, array
+from RattleAssembly.Calls use Entry, found_in, registers_at, saved, word
+use RattleAssembly.Machine as X
+from RattleAssembly.Machine use after_label, label
+from RattleAssembly.Operands use imm, low_part, mem
+use RattleAssembly.Scalar as S
+from RattleAssembly.Proofs.Running use
+    Block, Contents, Finishes, From, Job, begin, job, run, stored, within
+from RattleAssembly.State use
+    Register, Registers, joined, lane, r8, rax, rcx, rdi, rdx, rsi, set_general, size32, size64,
+    size8
+from Rattle.machine.specs.Lemmas.Memory use even_is, misaligned_is
+from Rattle.rulebook.specs.Rulebook use
+    Add, AddUpperToPc, And, BadJump, Branch, Breakpoint, Byte, Condition, Continue, Divide, DivideUnsigned,
+    Equal, Faulted, Fence, GreaterOrEqual, GreaterOrEqualUnsigned, Half, Instruction, Jump, JumpRegister,
+    Less, LessUnsigned, Load, LoadUpper, Machine, Multiply, MultiplyHigh,
+    MultiplyHighSignedUnsigned, MultiplyHighUnsigned, NotEqual, Operation, Or, Outcome, Remainder,
+    RemainderUnsigned, SetIfLess, SetIfLessUnsigned, ShiftLeft, ShiftRight, ShiftRightSigned, Store,
+    Subtract, SystemCall, Width, WithConstant, WithRegister, Word, Xor, add, compute, decode,
+    execute, holds, in_ram, ram_start, read, size, value_at, widened, with_value, written
+from Rattle.translator.specs use Did, IsPlace, Sound
+from Rattle.translator.specs.Lemmas.Follow use
+    Fits, Goes, fits_of_decode, follow_keeps, get_or-set, get_or-with_value, goes,
+    length-with_value, passes, read-lt
+from Rattle.translator.specs.Lemmas.Values use
+    compute-lt, high_mixed_is, high_signed_is, high_unsigned_is, less_is, shifted_is,
+    widened_byte_is, widened_half_is, widened_word_is
+from Rattle.translator.specs.Translate use
+    aim, answer, at_offset, avoid_code, body, choose, code_of, constant, do_, ends, fetch, find, follow, get, go, in_guest_ram, is_aligned, is_translated,
+    leave, narrow, operate, put_, reach, ready, refused, touches, translate, translated, way_out
+from native.Bool use eqb
+from native.List use get_or, length, set
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- The label
+
+abbrev NoLabels : List X.Instruction → Type 0
+NoLabels [] = Unit
+NoLabels (X.label _ ∷ _) = ⊥
+NoLabels (_ ∷ rest) = NoLabels rest
+
+after-none : (code rest : List X.Instruction) → NoLabels code
+    → after_label 0 (code ++ label 0 ∷ rest) ≡ rest
+after-none [] rest _ = refl
+after-none (X.label _ ∷ _) rest never = absurd never
+after-none (X.jump _ ∷ code) rest none_of = after-none code rest none_of
+after-none (X.jump_if _ _ ∷ code) rest none_of = after-none code rest none_of
+after-none (X.ret ∷ code) rest none_of = after-none code rest none_of
+after-none (X.perform _ ∷ code) rest none_of = after-none code rest none_of
+
+none-in-both : (a b : List X.Instruction) → NoLabels a → NoLabels b → NoLabels (a ++ b)
+none-in-both [] b _ after = after
+none-in-both (X.label _ ∷ _) b never _ = absurd never
+none-in-both (X.jump _ ∷ a) b before after = none-in-both a b before after
+none-in-both (X.jump_if _ _ ∷ a) b before after = none-in-both a b before after
+none-in-both (X.ret ∷ a) b before after = none-in-both a b before after
+none-in-both (X.perform _ ∷ a) b before after = none-in-both a b before after
+
+none-in-put : (guest : ℕ) (from : Register) → NoLabels (put_ guest from)
+none-in-put guest from = by_case (eqb guest 0)
+  where
+    by_case : (b : Bool)
+        → NoLabels (cond b [] [ do_ (S.put size32 (at_offset rdi (4 * guest)) from) ])
+    by_case true = tt
+    by_case false = tt
+
+none-in-operate : (o : Operation) → NoLabels (operate o)
+none-in-operate Add = tt
+none-in-operate Subtract = tt
+none-in-operate ShiftLeft = tt
+none-in-operate SetIfLess = tt
+none-in-operate SetIfLessUnsigned = tt
+none-in-operate Xor = tt
+none-in-operate ShiftRight = tt
+none-in-operate ShiftRightSigned = tt
+none-in-operate Or = tt
+none-in-operate And = tt
+none-in-operate Multiply = tt
+none-in-operate MultiplyHigh = tt
+none-in-operate MultiplyHighSignedUnsigned = tt
+none-in-operate MultiplyHighUnsigned = tt
+none-in-operate Divide = tt
+none-in-operate DivideUnsigned = tt
+none-in-operate Remainder = tt
+none-in-operate RemainderUnsigned = tt
+
+none-in-code : (start count pc done : ℕ) (it : Instruction)
+    → NoLabels (code_of start count pc done it)
+none-in-code start count pc done (LoadUpper rd _) = none-in-put rd rax
+none-in-code start count pc done (AddUpperToPc rd _) = none-in-put rd rax
+none-in-code start count pc done (Jump rd _) = none-in-both (put_ rd rax) _ (none-in-put rd rax) tt
+none-in-code start count pc done (JumpRegister rd _ _) =
+    none-in-both (put_ rd rcx) _ (none-in-put rd rcx) tt
+none-in-code start count pc done (Branch _ _ _ _) = tt
+none-in-code start count pc done (Load _ true rd _ _) = none-in-put rd rax
+none-in-code start count pc done (Load _ false rd _ _) = none-in-put rd rax
+none-in-code start count pc done (Store _ _ _ _) = tt
+none-in-code start count pc done (WithConstant o rd _ _) =
+    none-in-both (operate o) _ (none-in-operate o) (none-in-put rd rax)
+none-in-code start count pc done (WithRegister o rd _ _) =
+    none-in-both (operate o) _ (none-in-operate o) (none-in-put rd rax)
+none-in-code start count pc done Fence = tt
+none-in-code start count pc done SystemCall = tt
+none-in-code start count pc done Breakpoint = tt
+
+none-in-block : (start count : ℕ) (words : List ℕ) (pc done : ℕ)
+    → NoLabels (translate start count words pc done)
+none-in-block start count [] pc done = tt
+none-in-block start count (w ∷ rest) pc done =
+    decoded (decode w) (none-in-block start count rest (pc + 4) (done + 1))
+  where
+    chosen : (b : Bool) {x y : List X.Instruction} → NoLabels x → NoLabels y → NoLabels (cond b x y)
+    chosen true a _ = a
+    chosen false _ b = b
+
+    decoded : (d : Option Instruction)
+        → NoLabels (translate start count rest (pc + 4) (done + 1))
+        → NoLabels (elim d as (λ _. List X.Instruction) [
+          | none ↦ leave start count pc done
+          | some it ↦
+              cond (refused start count pc done it) (leave start count pc done)
+                (code_of start count pc done it
+                  ++ cond (ends it) [] (translate start count rest (pc + 4) (done + 1)))
+        ])
+    decoded none _ = tt
+    decoded (some it) later =
+        chosen (refused start count pc done it) {x = leave start count pc done} {y =
+          code_of start count pc done it
+            ++ cond (ends it) [] (translate start count rest (pc + 4) (done + 1))} tt
+          (none-in-both (code_of start count pc done it) _ (none-in-code start count pc done it)
+            (chosen (ends it) {x = []} {y = translate start count rest (pc + 4) (done + 1)} tt later))
+
+-- ---- One call
+
+-- The code may change `rax`, `rcx`, `r8`, `r9` and the flags, but none of these.
+abbrev Kept : (before after : Registers) → Type 0
+Kept s s' =
+    (saved s' ≡ saved s) × (s'.general rdi ≡ s.general rdi) × (s'.general rsi ≡ s.general rsi)
+    × (s'.general rdx ≡ s.general rdx)
+
+mod _ (code : List X.Instruction) (before after : Machine) (result : ℕ) (entry : Entry) where
+  abbrev arguments : List Argument
+  arguments = [ unique (array (unsigned size32) 32) before.registers,
+      unique_slice (unsigned size8) before.ram ]
+
+  abbrev this : Job
+  this = job code (passed arguments (after.registers, (after.ram, tt))) (some (word size64 result)) entry
+
+  -- The x86 machine holds these guest registers and this RAM.
+  record At (registers ram : List ℕ) (s : Registers) (c : Contents) : Type 0 where
+    kept : saved s ≡ saved (registers_at entry)
+    bases :
+        (s.general rdi ≡ entry.general rdi) × (s.general rsi ≡ entry.general rsi)
+        × (s.general rdx ≡ length before.ram)
+    has_registers : (r : ℕ) → c 0 r ≡ get_or registers r 0
+    has_ram : (i : ℕ) → c 1 i ≡ get_or ram i 0
+    same_length : length ram ≡ length before.ram
+
+  moves : {registers ram : List ℕ} {s s' : Registers} {c : Contents}
+      → At registers ram s c → Kept s s' → At registers ram s' c
+  moves now same = record {
+    kept = same.0 ∙ now.kept;
+    bases = (same.1 ∙ now.bases.0, same.2 ∙ now.bases.1, same.3 ∙ now.bases.2);
+    has_registers = now.has_registers;
+    has_ram = now.has_ram;
+    same_length = now.same_length;
+  }
+
+  mod _ (bounds : entry.general rdi + 128 < 2 ^ 64 × entry.general rsi + length before.ram < 2 ^ 64)
+      where
+    gets : (to : Register) (guest : ℕ) (rest : List X.Instruction) (s : Registers) (c : Contents)
+        (m : Machine)
+        → At m.registers m.ram s c → guest < 32
+        → Block this rest (set_general to (read m guest) s) c
+        → Block this (get to guest ∷ rest) s c
+    gets to guest rest s c m now small next = by_case (eqb guest 0) next
+      where
+        by_case : (b : Bool)
+            → Block this rest (set_general to (cond b 0 (get_or m.registers guest 0)) s) c
+            → Block this
+                (do_ (S.move size32 to (cond b (imm 0) (mem (at_offset rdi (4 * guest))))) ∷ rest) s c
+        by_case true next = next
+        by_case false next =
+            within 0 guest (omega (now.bases, bounds)) (
+              subst (λ v. Block this rest (set_general to v s) c) (sym (now.has_registers guest)) next)
+
+    puts : (guest : ℕ) (from : Register) (value : ℕ) (rest : List X.Instruction) (s : Registers)
+        (c : Contents) (m : Machine)
+        → At m.registers m.ram s c → guest < 32 → length m.registers ≡ 32
+        → low_part size32 from s ≡ value
+        → ((c' : Contents) → At (written m.registers guest value) m.ram s c' → Block this rest s c')
+        → Block this (put_ guest from ++ rest) s c
+    unfolding stored lane
+    puts guest from value rest s c m now small whole is next = by_case (eqb guest 0) next
+      where
+        writes : (r : ℕ)
+            → stored size32 guest 1 (low_part size32 from s) (c 0) r
+              ≡ get_or (set m.registers guest value) r 0
+        writes r =
+            grind_qf (get_or-set m.registers guest value r omega, now.has_registers r, is)
+
+        by_case : (b : Bool)
+            → ((c' : Contents)
+                → At (cond b m.registers (set m.registers guest value)) m.ram s c'
+                → Block this rest s c')
+            → Block this
+                (cond b [] [ do_ (S.put size32 (at_offset rdi (4 * guest)) from) ] ++ rest) s c
+        by_case true next = next c now
+        by_case false next = within 0 guest (omega (now.bases, bounds)) (next _ (record {
+            kept = now.kept;
+            bases = now.bases;
+            has_registers = writes;
+            has_ram = now.has_ram;
+            same_length = now.same_length;
+          }))
+
+    -- `rax` and `rcx` hold the operands, and `rax` gets the result.
+    operates : (o : Operation) (a b : ℕ) (rest : List X.Instruction) (s : Registers) (c : Contents)
+        → is_translated o ≡ true → a < 2 ^ 32 → b < 2 ^ 32
+        → s.general rax ≡ a → s.general rcx ≡ b
+        → ((s' : Registers) → s'.general rax ≡ compute o a b → Kept s s' → Block this rest s' c)
+        → Block this (operate o ++ rest) s c
+    operates Add a b rest s c _ sa sb ia ib next = next _ (rw (ia, ib) omega) (refl, refl, refl, refl)
+    operates Subtract a b rest s c _ sa sb ia ib next =
+        next _ (rw (ia, ib) omega) (refl, refl, refl, refl)
+    operates Xor a b rest s c _ sa sb ia ib next =
+        next _ (rw (ia, ib) grind_qf) (refl, refl, refl, refl)
+    operates Or a b rest s c _ sa sb ia ib next =
+        next _ (rw (ia, ib) grind_qf) (refl, refl, refl, refl)
+    operates And a b rest s c _ sa sb ia ib next =
+        next _ (rw (ia, ib) grind_qf) (refl, refl, refl, refl)
+    operates ShiftLeft a b rest s c _ sa sb ia ib next =
+        next _ (rw (ia, ib) grind_qf) (refl, refl, refl, refl)
+    operates ShiftRight a b rest s c _ sa sb ia ib next =
+        next _ (rw (ia, ib) grind_qf) (refl, refl, refl, refl)
+    operates ShiftRightSigned a b rest s c _ sa sb ia ib next =
+        next _ (rw (ia, ib) (grind_qf (shifted_is a (b % 32) sa))) (refl, refl, refl, refl)
+    operates SetIfLess a b rest s c _ sa sb ia ib next =
+        next _ (rw (ia, ib) (grind_qf (less_is a b sa sb))) (refl, refl, refl, refl)
+    operates SetIfLessUnsigned a b rest s c _ sa sb ia ib next =
+        next _ (rw (ia, ib) grind_qf) (refl, refl, refl, refl)
+    operates Multiply a b rest s c _ sa sb ia ib next =
+        next _ (rw (ia, ib) grind_qf) (refl, refl, refl, refl)
+    operates MultiplyHigh a b rest s c _ sa sb ia ib next =
+        next _ (rw (ia, ib) (grind_qf (high_signed_is a b sa sb))) (refl, refl, refl, refl)
+    operates MultiplyHighSignedUnsigned a b rest s c _ sa sb ia ib next =
+        next _ (rw (ia, ib) (grind_qf (high_mixed_is a b sa sb))) (refl, refl, refl, refl)
+    operates MultiplyHighUnsigned a b rest s c _ sa sb ia ib next =
+        next _ (rw (ia, ib) (grind_qf (high_unsigned_is a b sa sb))) (refl, refl, refl, refl)
+    operates Divide a b rest s c never _ _ _ _ _ = absurd grind_qf
+    operates DivideUnsigned a b rest s c never _ _ _ _ _ = absurd grind_qf
+    operates Remainder a b rest s c never _ _ _ _ _ = absurd grind_qf
+    operates RemainderUnsigned a b rest s c never _ _ _ _ _ = absurd grind_qf
+
+    -- `rax` gets the distance from the start of RAM, unless the access would leave RAM.
+    finds : (rs1 offset : ℕ) (width : Width) (rest : List X.Instruction) (s : Registers)
+        (c : Contents) (m : Machine)
+        → At m.registers m.ram s c → Sound m → rs1 < 32 → offset < 2 ^ 32
+        → (in_ram m.ram (add (read m rs1) offset) (size width) ≡ false
+          → (s' : Registers) → Kept s s' → s'.general r8 ≡ s.general r8 → From this 0 s' c)
+        → (in_ram m.ram (add (read m rs1) offset) (size width) ≡ true
+          → (s' : Registers) → Kept s s' → s'.general r8 ≡ s.general r8
+          → s'.general rax ≡ add (read m rs1) offset - ram_start
+          → Block this rest s' c)
+        → Block this (find rs1 offset width ++ rest) s c
+    finds rs1 offset width rest s c m now sound small fits outside inside =
+        gets rax rs1 (reach offset width ++ rest) s c m now small (
+          let a = read m rs1 in
+          let far = read-lt m rs1 sound in
+          let most = sound.addressable in
+          let long = now.bases.2 ∙ sym now.same_length in
+          (λ is. outside grind_qf _ (refl, refl, refl, refl) refl,
+            λ is. inside grind_qf _ (refl, refl, refl, refl) refl grind_qf))
+
+    -- ---- One instruction
+
+    mod _ (start count : ℕ) (place : IsPlace start count) (m : Machine) (done : ℕ)
+        (sound : Sound m) (small_pc : m.pc < 2 ^ 32) (is_even : m.pc % 4 ≡ 0) (more : done < count) where
+      -- What is left to show if the block leaves before the instruction, and if it goes on.
+      abbrev Leaving : Instruction → Type 0
+      Leaving it =
+          ready start count m it ≡ false
+          → (s : Registers) (c : Contents)
+          → At m.registers m.ram s c → s.general r8 ≡ answer m.pc done → From this 0 s c
+
+      abbrev Going : Instruction → List X.Instruction → Type 0
+      Going it rest =
+          ready start count m it ≡ true
+          → (next : Machine) → (execute m it).0 ≡ next
+          → (s : Registers) (c : Contents)
+          → At next.registers next.ram s c
+          → (ends it ≡ true → s.general r8 ≡ answer next.pc (done + 1))
+          → Block this rest s c
+
+      abbrev Does : Instruction → Type 0
+      Does it =
+          (rest : List X.Instruction) (s : Registers) (c : Contents)
+          → At m.registers m.ram s c → Leaving it → Going it rest
+          → Block this (code_of start count m.pc done it ++ rest) s c
+
+      no_end : {A : Type 0} → false ≡ true → A
+      no_end never = absurd grind_qf
+
+      sets : (rd value : ℕ) → rd < 32 → value < 2 ^ 32
+          → (rest : List X.Instruction) (s : Registers) (c : Contents)
+          → At m.registers m.ram s c
+          → ((s' : Registers) (c' : Contents) → At (written m.registers rd value) m.ram s' c'
+            → Block this rest s' c')
+          → Block this (constant rax value ∷ (put_ rd rax ++ rest)) s c
+      sets rd value small fits rest s c now next =
+          puts rd rax value rest _ c m (moves now (refl, refl, refl, refl)) small sound.registers omega
+            (next _)
+
+      upper_is : (rd value : ℕ) → rd < 32 → value < 2 ^ 32 → Does (LoadUpper rd value)
+      upper_is rd value small fits rest s c now _ next =
+          sets rd value small fits rest s c now λ s' c' at. next refl _ refl s' c' at no_end
+
+      upper_to_pc_is : (rd value : ℕ) → rd < 32 → Does (AddUpperToPc rd value)
+      upper_to_pc_is rd value small rest s c now _ next =
+          sets rd (add m.pc value) small omega rest s c now
+            λ s' c' at. next refl _ refl s' c' at no_end
+
+      jump_is : (rd offset : ℕ) → rd < 32 → is_aligned (add m.pc offset) ≡ true → Does (Jump rd offset)
+      jump_is rd offset small even rest s c now _ next =
+          let target = add m.pc offset in
+          let last = [ constant r8 (answer target (done + 1)) ] in
+          subst (λ code. Block this (constant rax (add m.pc 4) ∷ code) s c)
+            (sym (append_assoc (put_ rd rax) last rest))
+            (sets rd (add m.pc 4) small omega (last ++ rest) s c now λ s' c' at.
+              next even (record { pc = target; registers = written m.registers rd (add m.pc 4); ram = m.ram })
+                (rw even refl) _ c' (moves at (refl, refl, refl, refl)) (λ _. omega place))
+
+      computes : (o : Operation) (rd a b : ℕ) (rest : List X.Instruction) (s : Registers)
+          (c : Contents)
+          → rd < 32 → is_translated o ≡ true → a < 2 ^ 32 → b < 2 ^ 32
+          → s.general rax ≡ a → s.general rcx ≡ b → At m.registers m.ram s c
+          → ((s' : Registers) (c' : Contents)
+            → At (written m.registers rd (compute o a b)) m.ram s' c' → Block this rest s' c')
+          → Block this (operate o ++ (put_ rd rax ++ rest)) s c
+      computes o rd a b rest s c small known small_a small_b is_a is_b now next =
+          operates o a b (put_ rd rax ++ rest) s c known small_a small_b is_a is_b λ s' is same.
+            puts rd rax (compute o a b) rest s' c m (moves now same) small sound.registers
+              (ap (◌% 2 ^ 32) is ∙ mod-eq_of_lt (compute-lt o a b known small_a small_b)) (next s')
+
+      constants : (o : Operation) (rd rs1 value : ℕ) → rd < 32 → rs1 < 32 → value < 2 ^ 32
+          → is_translated o ≡ true → Does (WithConstant o rd rs1 value)
+      constants o rd rs1 value small small1 fits known rest s c now _ next =
+          gets rax rs1 (constant rcx value ∷ ((operate o ++ put_ rd rax) ++ rest)) s c m now small1 (
+            subst (λ code. Block this code (at_operands (read m rs1) value) c)
+              (sym (append_assoc (operate o) (put_ rd rax) rest))
+              (computes o rd (read m rs1) value rest (at_operands (read m rs1) value) c small known
+                (read-lt m rs1 sound) fits refl (mod-eq_of_lt omega) (moves now (refl, refl, refl, refl))
+                λ s' c' at. next known _ refl s' c' at no_end))
+        where
+          at_operands : (a b : ℕ) → Registers
+          at_operands a b = set_general rcx (b % 2 ^ 64) (set_general rax a s)
+
+      operands : (o : Operation) (rd rs1 rs2 : ℕ) → rd < 32 → rs1 < 32 → rs2 < 32
+          → is_translated o ≡ true → Does (WithRegister o rd rs1 rs2)
+      operands o rd rs1 rs2 small small1 small2 known rest s c now _ next =
+          let s1 = set_general rax (read m rs1) s in
+          let s2 = set_general rcx (read m rs2) s1 in
+          gets rax rs1 (get rcx rs2 ∷ ((operate o ++ put_ rd rax) ++ rest)) s c m now small1 (
+            gets rcx rs2 ((operate o ++ put_ rd rax) ++ rest) s1 c m
+              (moves now (refl, refl, refl, refl)) small2 (
+              subst (λ code. Block this code s2 c) (sym (append_assoc (operate o) (put_ rd rax) rest))
+                (computes o rd (read m rs1) (read m rs2) rest s2 c small known (read-lt m rs1 sound)
+                  (read-lt m rs2 sound) refl refl (moves now (refl, refl, refl, refl))
+                  λ s' c' at. next known _ refl s' c' at no_end)))
+
+      fence_is : Does Fence
+      fence_is rest s c now _ next =
+          next refl _ refl s c now no_end
+
+      -- `next` has both answers ready, and the comparison picks one.
+      branch_is : (it : Condition) (rs1 rs2 offset : ℕ) → rs1 < 32 → rs2 < 32
+          → is_aligned (add m.pc offset) ≡ true → Does (Branch it rs1 rs2 offset)
+      branch_is it rs1 rs2 offset small1 small2 even rest s c now _ next =
+          let a = read m rs1 in
+          let b = read m rs2 in
+          let s1 = set_general rax a s in
+          gets rax rs1 (get rcx rs2 ∷ (choose start count m.pc done it offset ++ rest)) s c m now small1 (
+            gets rcx rs2 (choose start count m.pc done it offset ++ rest) s1 c m
+              (moves now (refl, refl, refl, refl)) small2
+              (picks it a b (read-lt m rs1 sound) (read-lt m rs2 sound) (set_general rcx b s1)
+                refl refl (moves now (refl, refl, refl, refl))
+                λ s' at is. next even _ (lands (holds it a b)) s' c at (λ _. is)))
+        where
+          target : Bool → ℕ
+          target taken = add m.pc (cond taken offset 4)
+
+          lands : (taken : Bool)
+              → (cond {A = Machine × Outcome} (is_aligned (target taken))
+                  (record { pc = target taken; registers = m.registers; ram = m.ram }, Continue)
+                  (m, Faulted (BadJump (target taken)))).0
+                ≡ record { pc = target taken; registers = m.registers; ram = m.ram }
+          lands true = rw even refl
+          lands false =
+              let zero_left : add m.pc 4 % 4 ≡ 0 = omega in
+              let next_even : is_aligned (add m.pc 4) ≡ true = rw zero_left refl in
+              rw next_even refl
+
+          picks : (it : Condition) (a b : ℕ) → a < 2 ^ 32 → b < 2 ^ 32 → (s : Registers)
+              → s.general rax ≡ a → s.general rcx ≡ b → At m.registers m.ram s c
+              → ((s' : Registers) → At m.registers m.ram s' c
+                → s'.general r8 ≡ answer (target (holds it a b)) (done + 1) → Block this rest s' c)
+              → Block this (choose start count m.pc done it offset ++ rest) s c
+          picks Equal a b small_a small_b s is_a is_b now next =
+              next _ (moves now (refl, refl, refl, refl)) (rw (is_a, is_b) (grind_qf place))
+          picks NotEqual a b small_a small_b s is_a is_b now next =
+              next _ (moves now (refl, refl, refl, refl)) (rw (is_a, is_b) (grind_qf place))
+          picks Less a b small_a small_b s is_a is_b now next =
+              next _ (moves now (refl, refl, refl, refl))
+                (rw (is_a, is_b) (grind_qf (place, less_is a b small_a small_b)))
+          picks GreaterOrEqual a b small_a small_b s is_a is_b now next =
+              next _ (moves now (refl, refl, refl, refl))
+                (rw (is_a, is_b) (grind_qf (place, less_is a b small_a small_b)))
+          picks LessUnsigned a b small_a small_b s is_a is_b now next =
+              next _ (moves now (refl, refl, refl, refl)) (rw (is_a, is_b) (grind_qf place))
+          picks GreaterOrEqualUnsigned a b small_a small_b s is_a is_b now next =
+              next _ (moves now (refl, refl, refl, refl)) (rw (is_a, is_b) (grind_qf place))
+
+      -- `jalr` computes its target, so its code has to check it.
+      aims : (a offset : ℕ) (rest : List X.Instruction) (s : Registers) (c : Contents)
+          → a < 2 ^ 32 → offset < 2 ^ 32 → s.general rax ≡ a
+          → let target = add a offset - add a offset % 2 in
+            (is_aligned target ≡ false → (s' : Registers) → Kept s s'
+              → s'.general r8 ≡ s.general r8 → From this 0 s' c)
+          → (is_aligned target ≡ true → (s' : Registers) → Kept s s' → s'.general rax ≡ target
+              → s'.general rcx ≡ add m.pc 4 → Block this rest s' c)
+          → Block this (aim start count m.pc done offset ++ rest) s c
+      aims a offset rest s c small fits is_a outside inside =
+          let sum = add a offset in
+          let target = sum - sum % 2 in
+          let is_target : bit_and ((s.general rax % 2 ^ 32 + offset % 2 ^ 32) % 2 ^ 32 % 2 ^ 32) 4294967294
+              ≡ target =
+            ap (λ n. bit_and n 4294967294) (rw is_a omega) ∙ even_is sum omega in
+          let is_rest : bit_and (target % 2 ^ 32 % 2 ^ 32) 3 ≡ target % 4 =
+            misaligned_is _ ∙ omega in
+          (λ is. outside (grind_qf (is_target, is_rest)) _ (refl, refl, refl, refl) refl,
+            λ is. inside (grind_qf (is_target, is_rest)) _ (refl, refl, refl, refl) is_target omega)
+
+      jump_register_is : (rd rs1 offset : ℕ) → rd < 32 → rs1 < 32 → offset < 2 ^ 32
+          → Does (JumpRegister rd rs1 offset)
+      jump_register_is rd rs1 offset small small1 fits rest s c now left next =
+          let a = read m rs1 in
+          let target = add a offset - add a offset % 2 in
+          let s0 = set_general r8 (answer m.pc done % 2 ^ 64) s in
+          let s1 = set_general rax a s0 in
+          let last = go start count m.pc done in
+          let there = moves now (refl, refl, refl, refl) in
+          gets rax rs1 (aim start count m.pc done offset ++ ((put_ rd rcx ++ last) ++ rest)) s0 c m
+            there small1
+            (aims a offset ((put_ rd rcx ++ last) ++ rest) s1 c (read-lt m rs1 sound) fits refl
+              (λ is s' same is_r8. left is s' c (moves now same) (is_r8 ∙ mod-eq_of_lt (omega place)))
+              λ even s' same is_target is_next.
+                subst (λ code. Block this code s' c) (sym (append_assoc (put_ rd rcx) last rest))
+                  (puts rd rcx (add m.pc 4) (last ++ rest) s' c m (moves now same) small
+                    sound.registers (rw is_next omega)
+                    λ c' at. next even
+                      (record { pc = target; registers = written m.registers rd (add m.pc 4); ram = m.ram })
+                      (rw even refl) _ c' (moves at (refl, refl, refl, refl))
+                      (λ _. rw is_target (omega place))))
+
+      -- ---- Memory
+
+      fetches : (width : Width) (is_signed : Bool) (at : ℕ) (rest : List X.Instruction)
+          (s : Registers) (c : Contents)
+          → At m.registers m.ram s c → s.general rax ≡ at → at + size width ≤ length m.ram
+          → ((s' : Registers) → Kept s s'
+            → low_part size32 rax s' ≡ widened (value_at m.ram at width) width is_signed
+            → Block this rest s' c)
+          → Block this (fetch width is_signed ∷ rest) s c
+      unfolding joined
+      fetches Byte true at rest s c now is_at inside next =
+          within 1 at (omega (now.bases, bounds, now.same_length)) (next _ (refl, refl, refl, refl)
+            (rw (now.has_ram at) (widened_byte_is _ (sound.are_bytes at))))
+      fetches Byte false at rest s c now is_at inside next =
+          within 1 at (omega (now.bases, bounds, now.same_length)) (next _ (refl, refl, refl, refl)
+            (rw (now.has_ram at) (omega (sound.are_bytes at))))
+      fetches Half true at rest s c now is_at inside next =
+          let b0 = sound.are_bytes at in
+          let b1 = sound.are_bytes (at + 1) in
+          let same : joined size8 2 (λ k. c 1 (at + k)) ≡ value_at m.ram at Half =
+            grind_qf (now.has_ram at, now.has_ram (at + 1), b0, b1) in
+          within 1 at (omega (now.bases, bounds, now.same_length)) (next _ (refl, refl, refl, refl)
+            (rw same (widened_half_is (value_at m.ram at Half) omega)))
+      fetches Half false at rest s c now is_at inside next =
+          let b0 = sound.are_bytes at in
+          let b1 = sound.are_bytes (at + 1) in
+          let same : joined size8 2 (λ k. c 1 (at + k)) ≡ value_at m.ram at Half =
+            grind_qf (now.has_ram at, now.has_ram (at + 1), b0, b1) in
+          within 1 at (omega (now.bases, bounds, now.same_length)) (next _ (refl, refl, refl, refl)
+            (rw same omega))
+      fetches Word is_signed at rest s c now is_at inside next = by_sign is_signed next
+        where
+          b0 : get_or m.ram at 0 < 2 ^ 8
+          b0 = sound.are_bytes at
+          b1 : get_or m.ram (at + 1) 0 < 2 ^ 8
+          b1 = sound.are_bytes (at + 1)
+          b2 : get_or m.ram (at + 2) 0 < 2 ^ 8
+          b2 = sound.are_bytes (at + 2)
+          b3 : get_or m.ram (at + 3) 0 < 2 ^ 8
+          b3 = sound.are_bytes (at + 3)
+
+          same : joined size8 4 (λ k. c 1 (at + k)) ≡ value_at m.ram at Word
+          same = grind_qf (now.has_ram at, now.has_ram (at + 1), now.has_ram (at + 2),
+              now.has_ram (at + 3), b0, b1, b2, b3)
+
+          by_sign : (signed : Bool)
+              → ((s' : Registers) → Kept s s'
+                → low_part size32 rax s' ≡ widened (value_at m.ram at Word) Word signed
+                → Block this rest s' c)
+              → Block this (fetch Word signed ∷ rest) s c
+          by_sign true next =
+              within 1 at (omega (now.bases, bounds, now.same_length)) (next _ (refl, refl, refl, refl)
+                (rw same (widened_word_is (value_at m.ram at Word) (omega (b0, b1, b2, b3)))))
+          by_sign false next =
+              within 1 at (omega (now.bases, bounds, now.same_length)) (next _ (refl, refl, refl, refl)
+                (rw same (omega (b0, b1, b2, b3))))
+
+      load_is : (width : Width) (is_signed : Bool) (rd rs1 offset : ℕ) → rd < 32 → rs1 < 32
+          → offset < 2 ^ 32 → Does (Load width is_signed rd rs1 offset)
+      load_is width is_signed rd rs1 offset small small1 fits rest s c now left next =
+          let address = add (read m rs1) offset in
+          let at = address - ram_start in
+          let s0 = set_general r8 (answer m.pc done % 2 ^ 64) s in
+          finds rs1 offset width (fetch width is_signed ∷ (put_ rd rax ++ rest)) s0 c m
+            (moves now (refl, refl, refl, refl)) sound small1 fits
+            (λ is s' same is_r8. left is s' c (moves now same) (is_r8 ∙ mod-eq_of_lt (omega place)))
+            λ is s' same is_r8 is_at.
+              fetches width is_signed at (put_ rd rax ++ rest) s' c (moves now same) is_at grind_qf
+                λ s2 same2 is_value.
+                  puts rd rax (widened (value_at m.ram at width) width is_signed) rest s2 c m
+                    (moves {s = s'} (moves {s = s0} (moves {s = s} now (refl, refl, refl, refl)) same) same2)
+                    small sound.registers is_value
+                    λ c' there.
+                      next is
+                        (record {
+                          pc = add m.pc 4;
+                          registers =
+                            written m.registers rd (widened (value_at m.ram at width) width is_signed);
+                          ram = m.ram;
+                        }) (rw is refl) s2 c' there no_end
+
+      -- What the store leaves in the area of RAM
+      stored_is : (width : Width) (at value : ℕ) (c : Contents) (s : Registers) (i : ℕ)
+          → value < 2 ^ 32 → s.general rcx ≡ value → at + size width ≤ length m.ram
+          → ((i : ℕ) → c 1 i ≡ get_or m.ram i 0)
+          → stored size8 at (size width) (low_part (narrow width) rcx s) (c 1) i
+            ≡ get_or (with_value m.ram at width value) i 0
+      unfolding stored lane
+      stored_is Byte at value c s i small is inside same =
+          rw (is, get_or-with_value m.ram at Byte value i inside, same i) (
+            let cases : (i ≡ at) ⊎ (i < at ⊎ at + 1 ≤ i) = omega in
+            elim cases [ inl it ↦ grind_qf it | inr it ↦ grind_qf it ])
+      stored_is Half at value c s i small is inside same =
+          rw (is, get_or-with_value m.ram at Half value i inside, same i) (
+            let cases : (i ≡ at) ⊎ (i ≡ at + 1) ⊎ (i < at ⊎ at + 2 ≤ i) = omega in
+            elim cases [ inl it ↦ grind_qf it | inr (inl it) ↦ grind_qf it | inr (inr it) ↦ grind_qf it ])
+      stored_is Word at value c s i small is inside same =
+          rw (is, get_or-with_value m.ram at Word value i inside, same i) (
+            let cases : (i ≡ at) ⊎ (i ≡ at + 1) ⊎ (i ≡ at + 2) ⊎ (i ≡ at + 3)
+                ⊎ (i < at ⊎ at + 4 ≤ i) = omega in
+            elim cases [
+              | inl it ↦ grind_qf it
+              | inr (inl it) ↦ grind_qf it
+              | inr (inr (inl it)) ↦ grind_qf it
+              | inr (inr (inr (inl it))) ↦ grind_qf it
+              | inr (inr (inr (inr it))) ↦ grind_qf it
+            ])
+
+      keeps_it : (width : Width) (at value : ℕ) (rest : List X.Instruction) (s : Registers)
+          (c : Contents)
+          → At m.registers m.ram s c → s.general rax ≡ at → s.general rcx ≡ value → value < 2 ^ 32
+          → at + size width ≤ length m.ram
+          → ((c' : Contents) → At m.registers (with_value m.ram at width value) s c'
+            → Block this rest s c')
+          → Block this (do_ (S.put (narrow width) in_guest_ram rcx) ∷ rest) s c
+      keeps_it width at value rest s c now is_at is small inside next = by_width width refl
+        where
+          there : (width' : Width) → width ≡ width' → (c' : Contents)
+              → ((r : ℕ) → c' 0 r ≡ c 0 r)
+              → ((i : ℕ) → c' 1 i ≡ stored size8 at (size width') (low_part (narrow width') rcx s) (c 1) i)
+              → Block this rest s c'
+          there width' same c' registers ram = next c' (record {
+              kept = now.kept;
+              bases = now.bases;
+              has_registers = λ r. registers r ∙ now.has_registers r;
+              has_ram = λ i.
+                  ram i
+                  ∙ subst (λ w. stored size8 at (size w) (low_part (narrow w) rcx s) (c 1) i
+                      ≡ get_or (with_value m.ram at width value) i 0) same
+                    (stored_is width at value c s i small is inside now.has_ram);
+              same_length = length-with_value m.ram at width value ∙ now.same_length;
+            })
+
+          by_width : (width' : Width) → width ≡ width'
+              → Block this (do_ (S.put (narrow width') in_guest_ram rcx) ∷ rest) s c
+          by_width Byte same =
+              let fits : at + 1 ≤ length m.ram = subst (λ w. at + size w ≤ length m.ram) same inside in
+              within 1 at (omega (now.bases, bounds, now.same_length)) (there Byte same _ (λ _. refl) λ _. refl)
+          by_width Half same =
+              let fits : at + 2 ≤ length m.ram = subst (λ w. at + size w ≤ length m.ram) same inside in
+              within 1 at (omega (now.bases, bounds, now.same_length)) (there Half same _ (λ _. refl) λ _. refl)
+          by_width Word same =
+              let fits : at + 4 ≤ length m.ram = subst (λ w. at + size w ≤ length m.ram) same inside in
+              within 1 at (omega (now.bases, bounds, now.same_length)) (there Word same _ (λ _. refl) λ _. refl)
+
+      -- One comparison tells whether the store is too near the block's code.
+      avoids : (address : ℕ) (rest : List X.Instruction) (s : Registers) (c : Contents)
+          → address < 2 ^ 32 → ram_start ≤ address → s.general rax ≡ address - ram_start
+          → (touches start count address ≡ true → (s' : Registers) → Kept s s'
+            → s'.general r8 ≡ s.general r8 → From this 0 s' c)
+          → (touches start count address ≡ false → (s' : Registers) → Kept s s'
+            → s'.general rax ≡ s.general rax → Block this rest s' c)
+          → Block this (avoid_code start count ++ rest) s c
+      avoids address rest s c small inside is_at near far =
+          (λ is. near (grind_qf place) _ (refl, refl, refl, refl) refl,
+            λ is. far (grind_qf place) _ (refl, refl, refl, refl) refl)
+
+      store_is : (width : Width) (rs1 rs2 offset : ℕ) → rs1 < 32 → rs2 < 32 → offset < 2 ^ 32
+          → Does (Store width rs1 rs2 offset)
+      store_is width rs1 rs2 offset small1 small2 fits rest s c now left next =
+          let address = add (read m rs1) offset in
+          let at = address - ram_start in
+          let s0 = set_general r8 (answer m.pc done % 2 ^ 64) s in
+          let last = do_ (S.put (narrow width) in_guest_ram rcx) ∷ rest in
+          let begun : At m.registers m.ram s0 c = moves now (refl, refl, refl, refl) in
+          finds rs1 offset width (avoid_code start count ++ (get rcx rs2 ∷ last)) s0 c m
+            begun sound small1 fits
+            (λ is s' same is_r8. left (rw is refl) s' c (moves now same)
+              (is_r8 ∙ mod-eq_of_lt (omega place)))
+            λ is s1 same is_r8 is_at.
+              let found : At m.registers m.ram s1 c = moves {s = s0} begun same in
+              avoids address (get rcx rs2 ∷ last) s1 c omega grind_qf is_at
+                (λ is_near s2 same2 is_r8'. left (rw (is, is_near) refl) s2 c (moves {s = s1} found same2)
+                  (is_r8' ∙ is_r8 ∙ mod-eq_of_lt (omega place)))
+                λ is_far s2 same2 is_same.
+                  let there : At m.registers m.ram s2 c = moves {s = s1} found same2 in
+                  gets rcx rs2 last s2 c m there small2
+                    (keeps_it width at (read m rs2) rest (set_general rcx (read m rs2) s2) c
+                      (moves there (refl, refl, refl, refl)) (is_same ∙ is_at) refl (read-lt m rs2 sound)
+                      grind_qf
+                      λ c' after.
+                        next (rw (is, is_far) refl)
+                          (record {
+                            pc = add m.pc 4;
+                            registers = m.registers;
+                            ram = with_value m.ram at width (read m rs2);
+                          }) (rw is refl) _ c' after no_end)
+
+      does : (it : Instruction) → Fits it → refused start count m.pc done it ≡ false → Does it
+      does (LoadUpper rd value) fits _ = upper_is rd value fits.0 fits.1
+      does (AddUpperToPc rd value) fits _ = upper_to_pc_is rd value fits.0
+      does (Jump rd offset) fits known = jump_is rd offset fits.0 grind_qf
+      does (JumpRegister rd rs1 offset) fits _ = jump_register_is rd rs1 offset fits.0 fits.1 fits.2
+      does (Branch it rs1 rs2 offset) fits known = branch_is it rs1 rs2 offset fits.0 fits.1 grind_qf
+      does (Load width is_signed rd rs1 offset) fits _ =
+          load_is width is_signed rd rs1 offset fits.0 fits.1 fits.2
+      does (Store width rs1 rs2 offset) fits _ = store_is width rs1 rs2 offset fits.0 fits.1 fits.2
+      does (WithConstant o rd rs1 value) fits known =
+          constants o rd rs1 value fits.0 fits.1 fits.2 grind_qf
+      does (WithRegister o rd rs1 rs2) fits known =
+          operands o rd rs1 rs2 fits.0 fits.1 fits.2 grind_qf
+      does Fence _ _ = fence_is
+      does SystemCall _ never = absurd grind_qf
+      does Breakpoint _ never = absurd grind_qf
+
+-- ---- A block
+
+refused_is : (start count done : ℕ) (m : Machine) (it : Instruction)
+    → refused start count m.pc done it ≡ true → ready start count m it ≡ false
+refused_is start count done m (LoadUpper _ _) never = absurd grind_qf
+refused_is start count done m (AddUpperToPc _ _) never = absurd grind_qf
+refused_is start count done m (Jump _ offset) is = grind_qf
+refused_is start count done m (JumpRegister _ _ _) never = absurd grind_qf
+refused_is start count done m (Branch _ _ _ offset) is = grind_qf
+refused_is start count done m (Load _ _ _ _ _) never = absurd grind_qf
+refused_is start count done m (Store _ _ _ _) never = absurd grind_qf
+refused_is start count done m (WithConstant o _ _ _) is = grind_qf
+refused_is start count done m (WithRegister o _ _ _) is = grind_qf
+refused_is start count done m Fence never = absurd grind_qf
+refused_is start count done m SystemCall _ = refl
+refused_is start count done m Breakpoint _ = refl
+
+mod _ (start : ℕ) (words : List ℕ) (place : IsPlace start (length words)) (before : Machine) where
+  abbrev count : ℕ
+  count = length words
+
+  abbrev after : Machine × ℕ
+  after = follow start count words 0 before
+
+  abbrev result : ℕ
+  result = answer after.0.pc after.1
+
+  abbrev code : List X.Instruction
+  code = translated start words
+
+  mod _ (entry : Entry)
+      (bounds : entry.general rdi + 128 < 2 ^ 64 × entry.general rsi + length before.ram < 2 ^ 64)
+      where
+    abbrev the_job : Job
+    the_job = this code before after.0 result entry
+
+    abbrev AtAll : Machine → Registers → Contents → Type 0
+    AtAll m s c = At code before after.0 result entry m.registers m.ram s c
+
+    out : (s : Registers) (c : Contents) → AtAll after.0 s c → s.general r8 ≡ result
+        → Finishes the_job way_out s c
+    out s c now is = run (now.kept, is,
+        (λ i _. now.has_registers i, (λ i _. now.has_ram i, tt)))
+
+    -- The block may stop at any word, in the state that `follow` stops in.
+    stops : (m : Machine) (done : ℕ) → (m, done) ≡ after
+        → (s : Registers) (c : Contents) → AtAll m s c → s.general r8 ≡ answer m.pc done
+        → Finishes the_job way_out s c
+    stops m done is s c now has =
+        out s c (subst (λ (it : Machine × ℕ). AtAll it.0 s c) is now)
+          (has ∙ ap (λ (it : Machine × ℕ). answer it.0.pc it.1) is)
+
+    way : after_label 0 code ≡ way_out
+    way = after-none (translate start count words start 0) way_out (none-in-block start count words start 0)
+
+    abbrev tail : List X.Instruction
+    tail = label 0 ∷ way_out
+
+    walks : (rest : List ℕ) (done : ℕ) (m : Machine) (s : Registers) (c : Contents)
+        → Sound m → m.pc ≡ start + 4 * done → done + length rest ≡ count
+        → follow start count rest done m ≡ after → AtAll m s c
+        → Block the_job (translate start count rest m.pc done ++ tail) s c
+    walks [] done m s c sound at far is now =
+        stops m done is _ c (moves code before after.0 result entry now (refl, refl, refl, refl))
+          (omega place)
+    walks (w ∷ rest) done m s c sound at far is now =
+        decoded (λ next. walks rest (done + 1) next) (decode w) refl is
+      where
+        Rest : Type 0
+        Rest = (next : Machine) (s : Registers) (c : Contents)
+            → Sound next → next.pc ≡ start + 4 * (done + 1) → done + 1 + length rest ≡ count
+            → follow start count rest (done + 1) next ≡ after → AtAll next s c
+            → Block the_job (translate start count rest next.pc (done + 1) ++ tail) s c
+
+        stays : (m, done) ≡ after → Block the_job (leave start count m.pc done ++ tail) s c
+        stays is =
+            stops m done is _ c (moves code before after.0 result entry now (refl, refl, refl, refl))
+              (omega place)
+
+        decoded : Rest → (d : Option Instruction) → decode w ≡ d
+            → elim d as (λ _. Machine × ℕ) [
+              | none ↦ (m, done)
+              | some it ↦
+                  cond (ready start count m it)
+                    (cond (ends it) ((execute m it).0, done + 1)
+                      (follow start count rest (done + 1) (execute m it).0))
+                    (m, done)
+            ] ≡ after
+            → Block the_job
+                (elim d as (λ _. List X.Instruction) [
+                  | none ↦ leave start count m.pc done
+                  | some it ↦
+                      cond (refused start count m.pc done it) (leave start count m.pc done)
+                        (code_of start count m.pc done it
+                          ++ cond (ends it) [] (translate start count rest (m.pc + 4) (done + 1)))
+                ] ++ tail) s c
+        decoded _ none _ is = stays is
+        decoded go_on (some it) is_it is = tried (refused start count m.pc done it) refl
+          where
+            fits : Fits it
+            fits = fits_of_decode w it is_it
+
+            stopped : ready start count m it ≡ false → (m, done) ≡ after
+            stopped not_ready = sym (rw not_ready refl) ∙ is
+
+            ran : ready start count m it ≡ true
+                → cond (ends it) ((execute m it).0, done + 1)
+                    (follow start count rest (done + 1) (execute m it).0) ≡ after
+            ran is_ready = sym (rw is_ready refl) ∙ is
+
+            more : List X.Instruction
+            more = cond (ends it) [] (translate start count rest (m.pc + 4) (done + 1))
+
+            goes_on : ready start count m it ≡ true
+                → (next : Machine) → (execute m it).0 ≡ next
+                → (s' : Registers) (c' : Contents) → AtAll next s' c'
+                → (ends it ≡ true → s'.general r8 ≡ answer next.pc (done + 1))
+                → Block the_job (more ++ tail) s' c'
+            goes_on is_ready next is_next s' c' there answered = ended (ends it) refl (ran is_ready)
+              where
+                it_goes : Goes m it
+                it_goes = goes m it start count sound (omega place) fits is_ready
+
+                ended : (b : Bool) → ends it ≡ b
+                    → cond b ((execute m it).0, done + 1)
+                        (follow start count rest (done + 1) (execute m it).0) ≡ after
+                    → Block the_job
+                        (cond b [] (translate start count rest (m.pc + 4) (done + 1)) ++ tail) s' c'
+                ended true is_end is =
+                    stops next (done + 1) (ap (λ m. (m, done + 1)) (sym is_next) ∙ is) s' c' there
+                      (answered is_end)
+                ended false not_yet is =
+                    let moved : next.pc ≡ m.pc + 4 =
+                      ap (λ (it : Machine). it.pc) (sym is_next) ∙ passes m it start count is_ready not_yet
+                      ∙ omega place in
+                    subst
+                      (λ pc. Block the_job (translate start count rest pc (done + 1) ++ tail) s' c') moved
+                      (go_on next s' c' (subst Sound is_next it_goes.sound) omega omega
+                        (ap (follow start count rest (done + 1)) (sym is_next) ∙ is) there)
+
+            tried : (b : Bool) → refused start count m.pc done it ≡ b
+                → Block the_job
+                    (cond b (leave start count m.pc done) (code_of start count m.pc done it ++ more)
+                      ++ tail) s c
+            tried true is_refused = stays (stopped (refused_is start count done m it is_refused))
+            tried false known =
+                subst (λ code. Block the_job code s c)
+                  (sym (append_assoc (code_of start count m.pc done it) more tail))
+                  (does code before after.0 result entry bounds start count place m done sound
+                    (omega place) (omega place) omega it fits known (more ++ tail) s c now
+                    (λ not_ready s' c' there has.
+                      subst (λ rest. Finishes the_job rest s' c') (sym way)
+                        (stops m done (stopped not_ready) s' c' there has))
+                    goes_on)
+
+  -- The theorem: the machine code of a block does what `follow` says, for every block of words,
+  -- wherever it lies and whatever the machine holds.
+  pub translated_is_right : Sound before → before.pc ≡ start
+      → Implements (body start words)
+          [ unique (array (unsigned size32) 32) before.registers,
+            unique_slice (unsigned size8) before.ram ]
+          (some (unsigned size64))
+          (λ answered left.
+            Did start words before.registers before.ram answered left.0 left.1.0)
+  translated_is_right sound at = record {
+    result = result;
+    left = (after.0.registers, (after.0.ram, tt));
+    is_valid = (omega (place, ended.1, ended.2),
+        ((ended.0.registers, λ i _. ended.0.are_words i),
+          ((ended.3, λ i _. ended.0.are_bytes i), tt)));
+    is_allowed = started (sym at);
+    is_only = λ other others _ is.
+        let same : (other ≡ result) × (others.0 ≡ after.0.registers) × (others.1.0 ≡ after.0.ram) =
+          same_start other others.0 others.1.0 is in
+        (same.0, λ i. (same.1 i, (same.2 i, tt)));
+    computes = begin omega λ entry known.
+        let bounds : entry.general rdi + 128 < 2 ^ 64
+            × entry.general rsi + length before.ram < 2 ^ 64 = omega known.passes in
+        subst
+          (λ pc. Block (the_job entry bounds) (translate start count words pc 0 ++ label 0 ∷ way_out)
+            (registers_at entry) (found_in entry (passed [ unique (array (unsigned size32) 32) before.registers,
+                unique_slice (unsigned size8) before.ram ]
+              (after.0.registers, (after.0.ram, tt)))))
+          at
+          (walks entry bounds words 0 before (registers_at entry)
+            (found_in entry (passed [ unique (array (unsigned size32) 32) before.registers,
+                unique_slice (unsigned size8) before.ram ]
+              (after.0.registers, (after.0.ram, tt)))) sound omega omega
+            refl (record {
+              kept = refl;
+              bases = (refl, refl, known.passes.1.1.0);
+              has_registers = λ _. refl;
+              has_ram = λ _. refl;
+              same_length = refl;
+            }));
+  }
+    where
+      there : ℕ → Machine
+      there pc = record { pc = pc; registers = before.registers; ram = before.ram }
+
+      Same : ℕ → (result : ℕ) (registers ram : List ℕ) → Type 0
+      Same pc result registers ram =
+          let after = follow start count words 0 (there pc) in
+          (result ≡ answer after.0.pc after.1) × (registers ≡ after.0.registers) × (ram ≡ after.0.ram)
+
+      started : start ≡ before.pc → Same start result after.0.registers after.0.ram
+      started is =
+          subst (λ pc. Same pc result after.0.registers after.0.ram) (sym is) (refl, refl, refl)
+
+      same_start : (result : ℕ) (registers ram : List ℕ)
+          → Same start result registers ram → Same before.pc result registers ram
+      same_start result registers ram = subst (λ pc. Same pc result registers ram) (sym at)
+
+      ended : Sound after.0 × after.0.pc < 2 ^ 32 × after.1 ≤ count
+          × (length after.0.ram ≡ length before.ram)
+      ended = follow_keeps start count place words 0 before sound omega omega
+
+-- The same as a function's proof asks for it: for any registers and RAM that Rattle can hold.
+pub block_is_right : (start : ℕ) (words registers ram : List ℕ)
+    → IsPlace start (length words)
+    → IsValid (array (unsigned size32) 32) registers
+    → IsValid (array (unsigned size8) (length ram)) ram
+    → length ram ≤ 2 ^ 31
+    → Implements (body start words)
+        [ unique (array (unsigned size32) 32) registers, unique_slice (unsigned size8) ram ]
+        (some (unsigned size64))
+        (λ answered left. Did start words registers ram answered left.0 left.1.0)
+block_is_right start words registers ram place are_words are_bytes short =
+    translated_is_right start words place
+      (record { pc = start; registers = registers; ram = ram })
+      (record {
+        registers = are_words.0;
+        are_words = below registers (2 ^ 32) omega (λ i is_in. are_words.1 i omega);
+        are_bytes = below ram (2 ^ 8) omega are_bytes.1;
+        addressable = short;
+      })
+      refl
+  where
+    below : (all : List ℕ) (limit : ℕ) → 0 < limit
+        → ((i : ℕ) → i < length all → get_or all i 0 < limit) → (i : ℕ) → get_or all i 0 < limit
+    below [] limit some_room _ i = some_room
+    below (it ∷ all) limit some_room inside zero = inside 0 omega
+    below (it ∷ all) limit some_room inside (suc i) =
+        below all limit some_room (λ j is_in. inside (suc j) omega) i

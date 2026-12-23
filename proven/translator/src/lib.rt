@@ -1,0 +1,142 @@
+//! Machine code for blocks of a guest program. `specs/Translate.antt` computes the x86 instructions
+//! from the RISC-V words, and `lemmas/Correct.antt` proves once, for every block, that they do what
+//! the rulebook says. So the crate `blocks` can hold as many as it likes.
+//!
+//! Each block there is an `asm fn`, which needs a function in Rattle with the same contract. That
+//! is `follow`, which has the emulator run the block. Where there is no proof, it runs instead.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use rulebook::RAM_START;
+
+ghost { use Rattle.rulebook.specs.Rulebook as book };
+ghost { from native.List use get_or };
+
+/// Runs a block that starts at `start`, up to its end or to an instruction that a block leaves to
+/// the emulator. The answer is the new `pc`, and above its 32 bits how many instructions ran.
+pub fn follow(words: &[u32], start: u32, registers: &mut [u32; 32], ram: &mut [u8]) -> u64
+    requires place { specs.IsPlace start (length words.now) }
+    requires addressable { length ram.old ≤ 2 ^ 31 }
+    requires zero_register { get_or registers.old 0 0 ≡ 0 }
+    ensures { specs.Did start words.now registers.old ram.old result registers.new ram.new }
+{
+    let mut pc = start;
+    let mut done = 0;
+    while done < words.len() {
+        let word = words[done];
+        let Some(ends) = plan(word, pc, registers, ram.len(), start, words.len()) else {
+            break;
+        };
+        pc = machine::run_word(pc, registers, ram, word).0;
+        done += 1;
+        if ends {
+            break;
+        }
+    }
+    u64::from(pc) + (done as u64) * 0x1_0000_0000
+}
+
+/// `None` if the block has to leave before this word, or else whether the word ends it.
+fn plan(word: u32, pc: u32, registers: &[u32; 32], ram: usize, start: u32, count: usize) -> Option<bool>
+    requires addressable { ram ≤ 2 ^ 31 }
+    requires place { specs.IsPlace start count }
+    requires zero_register { get_or registers.now 0 0 ≡ 0 }
+    ensures { (bytes : List ℕ) → length bytes ≡ ram → result ≡ specs.plan start count word (book.machine pc registers.now bytes) }
+{
+    let funct3 = machine::funct3(word);
+    let funct7 = word >> 25;
+    let a = machine::read(registers, word, 15);
+    match word & 0x7f {
+        0x37 | 0x17 => Some(false),
+        0x6f => end_at(pc.wrapping_add(machine::jump_offset(word))),
+        0x67 => {
+            if funct3 != 0 {
+                return None;
+            }
+            end_at(a.wrapping_add(machine::immediate(word)) & !1)
+        }
+        0x63 => {
+            if funct3 == 2 || funct3 == 3 {
+                return None;
+            }
+            end_at(pc.wrapping_add(machine::branch_offset(word)))
+        }
+        0x03 => {
+            let length = match funct3 {
+                0 | 4 => 1,
+                1 | 5 => 2,
+                2 => 4,
+                _ => return None,
+            };
+            let address = a.wrapping_add(machine::immediate(word));
+            goes_on(machine::fits(address.wrapping_sub(RAM_START) as usize, length, ram))
+        }
+        0x23 => {
+            let length = match funct3 {
+                0 => 1,
+                1 => 2,
+                2 => 4,
+                _ => return None,
+            };
+            let address = a.wrapping_add(machine::store_offset(word));
+            let inside = machine::fits(address.wrapping_sub(RAM_START) as usize, length, ram);
+            goes_on(inside && !touches(start, count, address))
+        }
+        0x13 => {
+            let shifts = funct3 == 1 && funct7 != 0 || funct3 == 5 && funct7 != 0 && funct7 != 0x20;
+            goes_on(!shifts)
+        }
+        0x33 => match funct7 {
+            0 => Some(false),
+            0x20 => goes_on(funct3 == 0 || funct3 == 5),
+            // Division is left to the emulator.
+            1 => goes_on(funct3 < 4),
+            _ => None,
+        },
+        0x0f => goes_on(funct3 < 2),
+        _ => None,
+    }
+}
+
+fn goes_on(it: bool) -> Option<bool>
+    ensures { result ≡ specs.when it false }
+{
+    if it { Some(false) } else { None }
+}
+
+fn end_at(target: u32) -> Option<bool>
+    ensures { result ≡ specs.when (specs.is_aligned target) true }
+{
+    if target & 3 == 0 { Some(true) } else { None }
+}
+
+/// Whether a store at this address might change the block.
+fn touches(start: u32, count: usize, address: u32) -> bool
+    requires { specs.IsPlace start count }
+    ensures { result ≡ specs.touches start count address }
+{
+    let start = u64::from(start);
+    let address = u64::from(address);
+    start < address + 4 && address < start + 4 * count as u64
+}
+
+/// Whether RAM holds these words from `at` on.
+pub fn holds_code(words: &[u32], at: usize, ram: &[u8]) -> bool
+    requires { length words.now ≤ 2 ^ 20 × at ≤ 2 ^ 32 }
+    ensures { result ≡ specs.holds_code words.now at ram.now }
+{
+    let mut index = 0;
+    while index < words.len() {
+        let from = at + 4 * index;
+        if from >= ram.len() || ram.len() - from < 4 {
+            return false;
+        }
+        let word = u32::from_le_bytes([ram[from], ram[from + 1], ram[from + 2], ram[from + 3]]);
+        if word != words[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}

@@ -1,0 +1,3 @@
+/build/
+/proven/bazel-*
+/proven/user.bazelrc

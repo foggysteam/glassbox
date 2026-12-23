@@ -1,0 +1,100 @@
+-- x86's arithmetic, which is unsigned with special cases, gives the rulebook's answers.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleAssembly.Operands use right_signed, shifted, sign_extended, signed_less
+from RattleAssembly.State use size16, size32, size64, size8
+from RattleIntegers.Integer use floor_div, ltb_ℤ, modulo, negsuc, pos, ℤ, ◌*ℤ◌
+from RattleIntegers.Proofs.Modulo use modulo-mul
+from Rattle.machine.specs.Lemmas.Products use high_is
+from Rattle.rulebook.specs.Rulebook use
+    Add, And, Divide, DivideUnsigned, Multiply, MultiplyHigh, MultiplyHighSignedUnsigned, MultiplyHighUnsigned,
+    Operation, Or, Remainder, RemainderUnsigned, SetIfLess, SetIfLessUnsigned, ShiftLeft, ShiftRight, ShiftRightSigned, Subtract,
+    Xor, compute, sign_extend, signed, wrap
+from Rattle.translator.specs.Translate use is_translated
+from native.Bits use bit_and-le_left, bit_or-lt-two-pow, bit_xor-lt-two-pow
+
+from native.Nat use div-le_self, mod-eq_of_lt, mod-lt, mul-le-mul
+from std.Bool use Bool, cond, false, true
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+pub less_is : (a b : ℕ) → a < 2 ^ 32 → b < 2 ^ 32
+    → signed_less size32 a b ≡ ltb_ℤ (signed a) (signed b)
+less_is a b small_a small_b = grind_qf
+
+-- A signed shift inverts a negative number, shifts it, and inverts it again.
+pub shifted_is : (a k : ℕ) → a < 2 ^ 32
+    → shifted right_signed size32 a k ≡ wrap (floor_div (signed a) (2 ^ k))
+shifted_is a k small = grind_qf (div-le_self (2 ^ 32 - 1 - a) (2 ^ k), div-le_self a (2 ^ k))
+
+pub widened_is : (a : ℕ) → a < 2 ^ 32
+    → sign_extended size32 size64 a ≡ modulo (signed a) (2 ^ 64)
+widened_is a small = grind_qf
+
+product-lt : (a b : ℕ) → a < 2 ^ 32 → b < 2 ^ 32 → a * b < 2 ^ 64
+product-lt a b small_a small_b =
+    let most : a * b ≤ (2 ^ 32 - 1) * (2 ^ 32 - 1) =
+      mul-le-mul {n₂ = 2 ^ 32 - 1} {m₂ = 2 ^ 32 - 1} omega omega in
+    omega
+
+pub high_unsigned_is : (a b : ℕ) → a < 2 ^ 32 → b < 2 ^ 32
+    → a * b % 2 ^ 64 / 2 ^ 32 ≡ compute MultiplyHighUnsigned a b
+high_unsigned_is a b small_a small_b =
+    ap (◌/ 2 ^ 32) (mod-eq_of_lt (product-lt a b small_a small_b))
+
+pub high_signed_is : (a b : ℕ) → a < 2 ^ 32 → b < 2 ^ 32
+    → sign_extended size32 size64 a * sign_extended size32 size64 b % 2 ^ 64 / 2 ^ 32
+      ≡ compute MultiplyHigh a b
+high_signed_is a b small_a small_b =
+    rw (widened_is a small_a, widened_is b small_b, ← modulo-mul (2 ^ 64) omega (signed a) (signed b))
+      (high_is (signed a *ℤ signed b))
+
+pub high_mixed_is : (a b : ℕ) → a < 2 ^ 32 → b < 2 ^ 32
+    → sign_extended size32 size64 a * b % 2 ^ 64 / 2 ^ 32 ≡ compute MultiplyHighSignedUnsigned a b
+high_mixed_is a b small_a small_b =
+    let same : modulo (pos b) (2 ^ 64) ≡ b = mod-eq_of_lt omega in
+    ap (λ it. sign_extended size32 size64 a * it % 2 ^ 64 / 2 ^ 32) (sym same)
+    ∙ rw (widened_is a small_a, ← modulo-mul (2 ^ 64) omega (signed a) (pos b)) (high_is (signed a *ℤ pos b))
+
+-- Every result fits a register.
+wrap-lt : (number : ℤ) → wrap number < 2 ^ 32
+wrap-lt (pos m) = mod-lt m omega
+wrap-lt (negsuc m) = omega
+
+flag-lt : (b : Bool) → cond b 1 0 < 2 ^ 32
+flag-lt true = omega
+flag-lt false = omega
+
+pub compute-lt : (operation : Operation) (a b : ℕ) → is_translated operation ≡ true
+    → a < 2 ^ 32 → b < 2 ^ 32 → compute operation a b < 2 ^ 32
+compute-lt Add a b _ small_a small_b = omega
+compute-lt Subtract a b _ small_a small_b = omega
+compute-lt ShiftLeft a b _ small_a small_b = mod-lt (a * 2 ^ (b % 32)) omega
+compute-lt SetIfLess a b _ small_a small_b = flag-lt _
+compute-lt SetIfLessUnsigned a b _ small_a small_b = flag-lt _
+compute-lt Xor a b _ small_a small_b = bit_xor-lt-two-pow 32 a b small_a small_b
+compute-lt ShiftRight a b _ small_a small_b = omega (div-le_self a (2 ^ (b % 32)))
+compute-lt ShiftRightSigned a b _ small_a small_b = wrap-lt _
+compute-lt Or a b _ small_a small_b = bit_or-lt-two-pow 32 a b small_a small_b
+compute-lt And a b _ small_a small_b = omega (bit_and-le_left a b)
+compute-lt Multiply a b _ small_a small_b = mod-lt (a * b) omega
+compute-lt MultiplyHigh a b _ small_a small_b = wrap-lt _
+compute-lt MultiplyHighSignedUnsigned a b _ small_a small_b = wrap-lt _
+compute-lt MultiplyHighUnsigned a b _ small_a small_b = omega (product-lt a b small_a small_b)
+
+compute-lt Divide a b no_code _ _ = absurd grind_qf
+compute-lt DivideUnsigned a b no_code _ _ = absurd grind_qf
+compute-lt Remainder a b no_code _ _ = absurd grind_qf
+compute-lt RemainderUnsigned a b no_code _ _ = absurd grind_qf
+
+-- Loads widen to 64 bits, of which the register takes 32.
+pub widened_byte_is : (value : ℕ) → value < 2 ^ 8
+    → sign_extended size8 size64 value % 2 ^ 32 ≡ sign_extend value 8
+widened_byte_is value small = grind_qf
+
+pub widened_half_is : (value : ℕ) → value < 2 ^ 16
+    → sign_extended size16 size64 value % 2 ^ 32 ≡ sign_extend value 16
+widened_half_is value small = grind_qf
+
+pub widened_word_is : (value : ℕ) → value < 2 ^ 32
+    → sign_extended size32 size64 value % 2 ^ 32 ≡ sign_extend value 32
+widened_word_is value small = grind_qf

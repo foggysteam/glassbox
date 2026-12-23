@@ -1,0 +1,11 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "glassbox",
+    o3 = True,
+    deps = [
+        "//rulebook",
+        "//runner",
+        "@rattle//library/std",
+    ],
+)

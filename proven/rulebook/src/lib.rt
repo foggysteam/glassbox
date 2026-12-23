@@ -1,0 +1,18 @@
+//! The rulebook: what every RV32IM instruction means, as a program that can run.
+//!
+//! It is written to be read and checked against the RISC-V manual, not to be fast. Each contract
+//! ties a function to its twin in `specs/Rulebook.antt`, so tests of this code are also tests of
+//! the rulebook that the proofs use.
+
+// Without this, each proof would also have to hold for a 32-bit `usize`.
+#![targets("x86_64-linux")]
+// Nothing here panics or runs forever.
+#![total]
+
+mod decode;
+mod execute;
+mod state;
+
+pub use decode::{Condition, Instruction, Operation, Width, decode};
+pub use execute::step;
+pub use state::{Fault, Outcome, RAM_LIMIT, RAM_START, State};

@@ -1,0 +1,177 @@
+//! The recording of a game: how it started, the keys for each picture, and some snapshots.
+
+use rulebook::State;
+use runner::host::Event;
+
+use crate::play::advance;
+use crate::snapshot::{self, Snapshot};
+
+ghost { from native.List use get_elem?, get_or };
+
+/// A snapshot is taken each time that this many pictures were shown, which is a second in Doom.
+const EVERY: usize = 35;
+
+/// The most snapshots to keep. In a full list, every other one of the older half goes. So they are
+/// close together for what just happened, and further apart the longer ago it was.
+const MOST_SNAPSHOTS: usize = 64;
+
+#[derive(Drop)]
+pub struct Tape {
+    start: State,
+    /// The keys for each picture so far
+    keys: Vec<u32>,
+    snapshots: Vec<Snapshot>,
+    /// How many of the pictures come before `state`. It is fewer than there are after going back.
+    position: usize,
+    state: State,
+    /// What the latest of those pictures was, or how the game ended there
+    last: Option<Event>,
+    ghost within: { position ≤ length keys },
+    ghost played: { state ≡ specs.play specs.fuel start (take position keys) },
+    ghost right: { (i : ℕ) (it : specs.Snapshot) → get_elem? snapshots i ≡ Some it → specs.Right specs.fuel start keys it },
+}
+
+impl Tape {
+    pub fn new(start: State) -> Tape
+        ensures { result.start ≡ start }
+        ensures { result.keys ≡ [] }
+    {
+        let state = start.clone();
+        Tape { start, keys: Vec::new(), snapshots: Vec::new(), position: 0, state, last: None }
+    }
+
+    /// The machine after the latest picture
+    pub fn state(&self) -> &State
+        ensures { result.now ≡ self.now.state }
+    {
+        &self.state
+    }
+
+    /// How many pictures come before the machine's state
+    pub fn position(&self) -> usize
+        ensures { result ≡ self.now.position }
+    {
+        self.position
+    }
+
+    /// How many pictures there are
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now.keys }
+    {
+        self.keys.len()
+    }
+
+    /// Plays on by one picture with new keys. After going back, this forgets the pictures that came
+    /// later. A game that ended stays as it is.
+    pub fn record(&mut self, keys: u32, text: &mut Vec<u8>) -> Event
+        ensures same_start { self.new.start ≡ self.old.start }
+        ensures adds { specs.goes_on self.old.last ≡ true → self.new.keys ≡ take self.old.position self.old.keys ++ [ keys ] }
+        ensures moves { specs.goes_on self.old.last ≡ true → self.new.position ≡ self.old.position + 1 }
+        ensures stays { specs.goes_on self.old.last ≡ false → self.new ≡ self.old }
+    {
+        if let Some(event) = self.last {
+            if !is_picture(event) {
+                return event;
+            }
+        }
+        if self.position < self.keys.len() {
+            self.forget_later();
+        }
+        let event = advance(&mut self.state, keys, text);
+        self.keys.push(keys);
+        self.position += 1;
+        self.last = Some(event);
+        if self.position % EVERY == 0 && is_picture(event) {
+            if self.snapshots.len() >= MOST_SNAPSHOTS {
+                self.thin_out();
+            }
+            self.snapshots.push(snapshot::take(&self.start, &self.state, self.position));
+        }
+        event
+    }
+
+    /// Goes to the picture that `count` others lead up to, itself included, and gives it again. It
+    /// changes nothing of the recording, so it can also go forward. There is no picture 0.
+    pub fn go_to(&mut self, count: usize) -> Option<Event>
+        ensures same_start { self.new.start ≡ self.old.start }
+        ensures same_keys { self.new.keys ≡ self.old.keys }
+        ensures arrives { 0 < count → count ≤ length self.old.keys → self.new.state ≡ specs.play specs.fuel self.old.start (take count self.old.keys) }
+        ensures same_picture { (before : ℕ) → count ≡ before + 1 → count ≤ length self.old.keys → result ≡ Some (specs.picture_after specs.fuel self.old.start self.old.keys before) }
+        ensures refuses { (count ≡ 0 ⊎ length self.old.keys < count) → result ≡ None × self.new ≡ self.old }
+    {
+        if count == 0 || count > self.keys.len() {
+            return None;
+        }
+
+        // The latest snapshot before that picture. The picture itself has to be played again.
+        let mut from = 0;
+        let mut best = None;
+        let mut index = 0;
+        while index < self.snapshots.len() {
+            let at = self.snapshots[index].count;
+            if at < count && at >= from {
+                from = at;
+                best = Some(index);
+            }
+            index += 1;
+        }
+        // The present state is better if it lies in between.
+        if self.position < from || self.position >= count {
+            self.state = match best {
+                Some(index) => snapshot::restore(&self.snapshots[index], &self.start),
+                None => self.start.clone(),
+            };
+            self.position = from;
+        }
+
+        // It was printed the first time.
+        let mut text = Vec::new();
+        while self.position < count {
+            let event = advance(&mut self.state, self.keys[self.position], &mut text);
+            self.position += 1;
+            self.last = Some(event);
+        }
+        self.last
+    }
+
+    /// Drops the pictures after the present one.
+    fn forget_later(&mut self)
+        ensures { self.new.start ≡ self.old.start }
+        ensures { self.new.state ≡ self.old.state }
+        ensures { self.new.position ≡ self.old.position }
+        ensures { self.new.keys ≡ take self.old.position self.old.keys }
+    {
+        let mut index = 0;
+        while index < self.snapshots.len() {
+            if self.snapshots[index].count > self.position {
+                let _ = self.snapshots.remove(index);
+            } else {
+                index += 1;
+            }
+        }
+        self.keys.truncate(self.position);
+    }
+
+    /// Drops every other snapshot of the older half.
+    fn thin_out(&mut self)
+        ensures { self.new.start ≡ self.old.start }
+        ensures { self.new.state ≡ self.old.state }
+        ensures { self.new.position ≡ self.old.position }
+        ensures { self.new.keys ≡ self.old.keys }
+    {
+        let mut index = 0;
+        while index < MOST_SNAPSHOTS / 4 && index < self.snapshots.len() {
+            let _ = self.snapshots.remove(index);
+            index += 1;
+        }
+    }
+}
+
+fn is_picture(event: Event) -> bool
+    ensures { result ≡ specs.is_picture event }
+{
+    match event {
+        Event::Frame { .. } => true,
+        _ => false,
+    }
+}

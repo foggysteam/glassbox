@@ -1,0 +1,12 @@
+-- Facts on lists that the code's proofs need.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌
+from native.List use length, set
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, ◌≡◌
+
+-- Setting an element past the end changes nothing.
+pub set-past : (xs : List ℕ) (i value : ℕ) → length xs ≤ i → set xs i value ≡ xs
+set-past [] i value _ = refl
+set-past (x ∷ xs) zero value never = absurd omega
+set-past (x ∷ xs) (suc i) value past = ap (λ rest. x ∷ rest) (set-past xs i value omega)

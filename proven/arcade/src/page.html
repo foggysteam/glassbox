@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Glassbox</title>
+<style>
+  body { margin: 0; min-height: 100vh; display: grid; place-content: center; justify-items: center;
+    gap: 16px; background: #0c0e14; color: #aab2c5; font: 16px/1.5 system-ui, sans-serif; }
+  canvas { width: min(92vw, 112vh); aspect-ratio: 4 / 3; image-rendering: pixelated;
+    border-radius: 6px; background: #000; }
+  p { margin: 0; min-height: 1.5em; max-width: 92vw; text-align: center; }
+  #film { display: flex; align-items: center; gap: 12px; width: min(92vw, 112vh); }
+  #film input { flex: 1; min-width: 0; accent-color: #6ea8fe; }
+  #film button { width: 84px; padding: 4px 0; border: 1px solid #3a4156; border-radius: 4px;
+    background: #171b26; color: inherit; font: inherit; }
+  #time { min-width: 9ch; text-align: right; font-variant-numeric: tabular-nums; }
+  kbd { padding: 1px 7px; border: 1px solid #3a4156; border-radius: 4px; font: inherit; }
+</style>
+<canvas width="320" height="200"></canvas>
+<div id="film">
+  <button id="pause">Pause</button>
+  <input id="slider" type="range" min="1" max="1" value="1" aria-label="Moment in the game">
+  <span id="time"></span>
+</div>
+<p>Drag the bar to go back. <kbd>P</kbd> pauses, or plays on from there and forgets what came
+  later.</p>
+<p><kbd>←</kbd> <kbd>→</kbd> move, <kbd>Space</kbd> launch or fire, <kbd>R</kbd> restart</p>
+<p>In Doom: <kbd>↑</kbd> <kbd>↓</kbd> or <kbd>W</kbd> <kbd>S</kbd> walk, <kbd>A</kbd> <kbd>D</kbd>
+  sidestep, <kbd>E</kbd> open, <kbd>Shift</kbd> run, <kbd>1</kbd> to <kbd>7</kbd> weapons,
+  <kbd>Tab</kbd> map, <kbd>Esc</kbd> menu, <kbd>Enter</kbd> choose</p>
+<p id="status" role="status"></p>
+<script>
+  const canvas = document.querySelector("canvas")
+  const context = canvas.getContext("2d")
+  const status = document.querySelector("#status")
+  const slider = document.querySelector("#slider")
+  const pause = document.querySelector("#pause")
+  const time = document.querySelector("#time")
+  // Each key's bit in what a game gets. guest/doom/platform.c has the same list. Two keys that do
+  // the same share a bit. There is no Ctrl, since Ctrl+W would close the tab.
+  const keys = [
+    ["ArrowLeft"], ["ArrowRight"], ["Space"], ["ArrowUp", "KeyW"], ["ArrowDown", "KeyS"], ["KeyA"],
+    ["KeyD"], ["KeyE"], ["ShiftLeft", "ShiftRight"], ["Enter"], ["Escape"], ["Tab"], ["KeyY"],
+    ["KeyN"], ["Digit1"], ["Digit2"], ["Digit3"], ["Digit4"], ["Digit5"], ["Digit6"], ["Digit7"],
+  ]
+  const bits = Object.fromEntries(keys.flatMap((codes, i) => codes.map(code => [code, 1 << i])))
+  let down = 0
+  // The keys that were pressed since the last frame, so that a short tap isn't missed
+  let tapped = 0
+  // Only one of these runs at a time: `play`, or `look` while the game is paused.
+  let busy = false
+  let paused = false
+  let wanted = 0
+
+  addEventListener("keydown", event => {
+    if (event.ctrlKey || event.metaKey || event.altKey) return
+    if (event.code in bits) {
+      down |= bits[event.code]
+      tapped |= bits[event.code]
+      event.preventDefault()
+    } else if (event.code === "KeyR" && !event.repeat) {
+      restart()
+    } else if (event.code === "KeyP" && !event.repeat) {
+      setPaused(!paused)
+    }
+  })
+  pause.addEventListener("click", () => {
+    setPaused(!paused)
+    // Otherwise Space and Enter would press it again.
+    pause.blur()
+  })
+  slider.addEventListener("input", () => {
+    wanted = Number(slider.value)
+    setPaused(true)
+    look()
+  })
+  slider.addEventListener("change", () => slider.blur())
+  addEventListener("keyup", event => { down &= ~(bits[event.code] ?? 0) })
+  addEventListener("blur", () => { down = 0 })
+
+  async function restart() {
+    try {
+      await fetch("/restart")
+    } catch {
+      status.textContent = "The emulator isn't running."
+      return
+    }
+    status.textContent = ""
+    wanted = 0
+    setPaused(false)
+  }
+
+  function setPaused(value) {
+    paused = value
+    pause.textContent = paused ? "Play" : "Pause"
+    if (!paused) play()
+  }
+
+  // Draws the picture of an answer, and gives how many of them there are in a second. If the game
+  // has none, it says why and gives nothing.
+  async function draw(reply) {
+    if (!reply.ok) {
+      const reason = await reply.text()
+      status.textContent = `Stopped: ${reason}. Drag the bar to go back, or press R to restart.`
+      return
+    }
+    const pixels = new Uint8ClampedArray(await reply.arrayBuffer())
+    const [width, height, rate, position, total] =
+      reply.headers.get("Picture").split(" ").map(Number)
+    if (canvas.width !== width || canvas.height !== height) {
+      canvas.width = width
+      canvas.height = height
+    }
+    context.putImageData(new ImageData(pixels, width, height), 0, 0)
+    status.textContent = ""
+    slider.max = total
+    // While the bar is being dragged, it is ahead of the pictures.
+    if (wanted === 0) slider.value = position
+    const clock = count => {
+      const seconds = Math.floor(count / rate)
+      return Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0")
+    }
+    time.textContent = clock(position) + " / " + clock(total)
+    return rate
+  }
+
+  // Shows the moment that the bar is at. Going back can take a while, so it skips the moments that
+  // the bar has already left.
+  async function look() {
+    if (busy) return
+    busy = true
+    try {
+      while (paused && wanted > 0) {
+        const count = wanted
+        const reply = await fetch("/go?to=" + count)
+        if (wanted === count) wanted = 0
+        await draw(reply)
+      }
+    } catch {
+      status.textContent = "The emulator isn't running. Start it, then press R."
+    }
+    busy = false
+    if (!paused) play()
+  }
+
+  // One frame at a time, at the game's own rate, whatever the screen's is.
+  async function play() {
+    if (busy) return
+    busy = true
+    let due = performance.now()
+    try {
+      while (!paused) {
+        const sent = down | tapped
+        tapped = 0
+        const rate = await draw(await fetch("/frame?keys=" + sent))
+        if (rate === undefined) {
+          setPaused(true)
+          break
+        }
+        due = Math.max(due + 1000 / rate, performance.now() - 50)
+        await new Promise(done => setTimeout(done, due - performance.now()))
+      }
+    } catch {
+      status.textContent = "The emulator isn't running. Start it, then press R."
+      setPaused(true)
+    }
+    busy = false
+    if (paused && wanted > 0) look()
+  }
+
+  play()
+</script>
+</html>

@@ -1,0 +1,21 @@
+-- What the derived `==` compares: which event it is, and then its fields.
+
+from Prim.Native.Nat use ℕ
+from Rattle.rulebook.specs.Rulebook use Fault
+from Rattle.runner.specs.Host use
+    AtBreakpoint, Disagreed, Event, Exited, Failed, Printed, RanOut, Showed
+from std.Logic use inl, inr, ◌⊎◌
+
+abbrev pub host-Event-fields :
+    Event
+    → (ℕ × (ℕ × Unit {0}))
+      ⊎ ((ℕ × (ℕ × (ℕ × (ℕ × (ℕ × Unit {0})))))
+        ⊎ ((ℕ × Unit {0}) ⊎ (Unit {0} ⊎ ((Fault × Unit {0}) ⊎ (Unit {0} ⊎ ((ℕ × Unit {0}) ⊎ ⊥))))))
+host-Event-fields (Printed start count) = inl (start, (count, tt))
+host-Event-fields (Showed start count width height rate) =
+    inr (inl (start, (count, (width, (height, (rate, tt))))))
+host-Event-fields (Exited code) = inr (inr (inl (code, tt)))
+host-Event-fields AtBreakpoint = inr (inr (inr (inl tt)))
+host-Event-fields (Failed fault) = inr (inr (inr (inr (inl (fault, tt)))))
+host-Event-fields RanOut = inr (inr (inr (inr (inr (inl tt)))))
+host-Event-fields (Disagreed pc) = inr (inr (inr (inr (inr (inr (inl (pc, tt)))))))

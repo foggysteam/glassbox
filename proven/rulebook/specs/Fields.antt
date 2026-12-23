@@ -1,0 +1,24 @@
+-- What the derived `==` compares: which variant it is, and then its fields.
+
+from Prim.Native.Nat use ℕ
+from Rattle.rulebook.specs.Rulebook use
+    BadFetch, BadJump, BadLoad, BadStore, BadWord, CalledHost, Continue, Fault, Faulted, HitBreakpoint,
+    Outcome
+from std.Logic use inl, inr, ◌⊎◌
+
+abbrev pub One : Type 0
+One = ℕ × Unit {0}
+
+abbrev pub state-Fault-fields : Fault → One ⊎ (One ⊎ (One ⊎ (One ⊎ (One ⊎ ⊥))))
+state-Fault-fields (BadFetch address) = inl (address, tt)
+state-Fault-fields (BadWord word) = inr (inl (word, tt))
+state-Fault-fields (BadJump target) = inr (inr (inl (target, tt)))
+state-Fault-fields (BadLoad address) = inr (inr (inr (inl (address, tt))))
+state-Fault-fields (BadStore address) = inr (inr (inr (inr (inl (address, tt)))))
+
+abbrev pub state-Outcome-fields :
+    Outcome → Unit {0} ⊎ (Unit {0} ⊎ (Unit {0} ⊎ ((Fault × Unit {0}) ⊎ ⊥)))
+state-Outcome-fields Continue = inl tt
+state-Outcome-fields CalledHost = inr (inl tt)
+state-Outcome-fields HitBreakpoint = inr (inr (inl tt))
+state-Outcome-fields (Faulted fault) = inr (inr (inr (inl (fault, tt))))

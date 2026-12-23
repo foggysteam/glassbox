@@ -1,0 +1,145 @@
+-- What the recording keeps true when it grows, shrinks, or goes back.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.rewind.specs use
+    Right, Snapshot, advance, picture_after, play, restored_ram
+from Rattle.rewind.specs.Lemmas.Replay use
+    play-append, play-next, play_keeps, right_after_less, right_after_more
+from Rattle.rulebook.specs.Rulebook use Machine
+from native.List use
+    drop, get_elem?, get_or, length, length-append, length-take_of_le,
+    take
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The invariant of a `Tape`
+pub record Sound_tape (fuel : ℕ) (start : Machine) (keys : List ℕ) (snapshots : List Snapshot)
+    (position : ℕ) (state : Machine) : Type 0 where
+  pub within : position ≤ length keys
+  pub played : state ≡ play fuel start (take position keys)
+  pub right : (i : ℕ) (it : Snapshot) → get_elem? snapshots i ≡ some it → Right fuel start keys it
+
+pub all_of : (xs : List ℕ) (count : ℕ) → length xs ≤ count → take count xs ≡ xs
+all_of [] zero _ = refl
+all_of [] (suc count) _ = refl
+all_of (x ∷ xs) zero never = absurd omega
+all_of (x ∷ xs) (suc count) short = ap (λ rest. x ∷ rest) (all_of xs count omega)
+
+-- One picture more, at the end
+pub grows : (fuel : ℕ) (start : Machine) (keys : List ℕ) (snapshots : List Snapshot)
+    (position : ℕ) (state : Machine) (key : ℕ)
+    → Sound_tape fuel start keys snapshots position state → length keys ≤ position
+    → Sound_tape fuel start (keys ++ (key ∷ [])) snapshots (position + 1) (advance fuel state key).0
+grows fuel start keys snapshots position state key sound full = record {
+  within = omega (length-append keys (key ∷ []), sound.within);
+  played =
+    ap (λ m. (advance fuel m key).0) (sound.played ∙ ap (play fuel start) (all_of keys position full))
+      ∙ sym (play-append fuel start keys (key ∷ []))
+      ∙ ap (play fuel start) (sym (all_of (keys ++ (key ∷ [])) (position + 1)
+          (omega (length-append keys (key ∷ []), full))));
+  right = λ i it is. right_after_more fuel start keys (key ∷ []) it (sound.right i it is);
+}
+
+last_or_before : (snapshots : List Snapshot) (new : Snapshot) (i : ℕ) (it : Snapshot)
+    → get_elem? (snapshots ++ (new ∷ [])) i ≡ some it
+    → (get_elem? snapshots i ≡ some it) ⊎ (new ≡ it)
+last_or_before [] new zero it is = inr (grind_qf (is))
+last_or_before [] new (suc i) it never = absurd grind_qf
+last_or_before (x ∷ xs) new zero it is = inl is
+last_or_before (x ∷ xs) new (suc i) it is = last_or_before xs new i it is
+
+-- One snapshot more, at the end
+pub snaps : (fuel : ℕ) (start : Machine) (keys : List ℕ) (snapshots : List Snapshot)
+    (position : ℕ) (state : Machine) (new : Snapshot)
+    → Sound_tape fuel start keys snapshots position state → Right fuel start keys new
+    → Sound_tape fuel start keys (snapshots ++ (new ∷ [])) position state
+snaps fuel start keys snapshots position state new sound right = record {
+  within = sound.within;
+  played = sound.played;
+  right = λ i it is.
+    elim (last_or_before snapshots new i it is) as (λ _. Right fuel start keys it) [
+      | inl old ↦ sound.right i it old
+      | inr same ↦ subst (Right fuel start keys) same right
+    ];
+}
+
+-- The future is forgotten, with the snapshots of it.
+pub forgets : (fuel : ℕ) (start : Machine) (keys : List ℕ) (kept : List Snapshot)
+    (position : ℕ) (state : Machine)
+    → position ≤ length keys → state ≡ play fuel start (take position keys)
+    → ((i : ℕ) (it : Snapshot) → get_elem? kept i ≡ some it
+        → Right fuel start keys it × it.count ≤ position)
+    → Sound_tape fuel start (take position keys) kept position state
+forgets fuel start keys kept position state within played right = record {
+  within = omega (length-take_of_le position keys within);
+  played = played ∙ ap (play fuel start) (sym (same_twice keys position));
+  right = λ i it is.
+    right_after_less fuel start keys position it within (right i it is).1 (right i it is).0;
+}
+  where
+    same_twice : (xs : List ℕ) (count : ℕ) → take count (take count xs) ≡ take count xs
+    same_twice [] zero = refl
+    same_twice [] (suc _) = refl
+    same_twice (x ∷ xs) zero = refl
+    same_twice (x ∷ xs) (suc count) = ap (λ rest. x ∷ rest) (same_twice xs count)
+
+pub inside : (xs : List Snapshot) (i : ℕ) (it : Snapshot) → get_elem? xs i ≡ some it
+    → i < length xs
+inside [] i it never = absurd grind_qf
+inside (x ∷ xs) zero it is = omega
+inside (x ∷ xs) (suc i) it is = omega (inside xs i it is)
+
+-- What a list has after one item is removed, it had before.
+gone : (xs : List Snapshot) (at i : ℕ) (it : Snapshot)
+    → get_elem? (take at xs ++ drop (suc at) xs) i ≡ some it
+    → ((i < at) × (get_elem? xs i ≡ some it)) ⊎ ((at ≤ i) × (get_elem? xs (suc i) ≡ some it))
+gone [] zero i it never = absurd grind_qf
+gone [] (suc at) i it never = absurd grind_qf
+gone (x ∷ xs) zero i it is = inr (omega, is)
+gone (x ∷ xs) (suc at) zero it is = inl (omega, is)
+gone (x ∷ xs) (suc at) (suc i) it is =
+    elim (gone xs at i it is) as (λ _.
+      ((suc i < suc at) × (get_elem? xs i ≡ some it))
+        ⊎ ((suc at ≤ suc i) × (get_elem? xs (suc i) ≡ some it))) [
+      | inl (before, same) ↦ inl (omega (before), same)
+      | inr (after, same) ↦ inr (omega (after), same)
+    ]
+
+pub removed : (xs : List Snapshot) (at i : ℕ) (it : Snapshot)
+    → get_elem? (take at xs ++ drop (at + 1) xs) i ≡ some it
+    → ((i < at) × (get_elem? xs i ≡ some it)) ⊎ ((at ≤ i) × (get_elem? xs (i + 1) ≡ some it))
+removed xs at i it is = grind (gone xs at i it, is)
+
+-- Every machine of the game has as much RAM as the first.
+pub same_size : (fuel : ℕ) (start state : Machine) (keys : List ℕ)
+    → state ≡ play fuel start keys → length start.ram ≡ length state.ram
+same_size fuel start state keys played =
+    sym (ap (λ m. length m.ram) played ∙ (play_keeps fuel start keys).ram)
+
+pub restored_size : (fuel : ℕ) (start : Machine) (keys : List ℕ) (it : Snapshot)
+    → Right fuel start keys it → length (restored_ram it.pages start.ram) ≡ length start.ram
+restored_size fuel start keys it (_, same) =
+    ap (λ m. length m.ram) same ∙ (play_keeps fuel start (take it.count keys)).ram
+
+-- One step of the replay
+pub replays : (fuel : ℕ) (start state after : Machine) (keys : List ℕ) (position key : ℕ)
+    → position < length keys → state ≡ play fuel start (take position keys)
+    → get_elem? keys position ≡ some key → after ≡ (advance fuel state key).0
+    → (after ≡ play fuel start (take (position + 1) keys))
+      × ((advance fuel state key).1 ≡ picture_after fuel start keys position)
+replays fuel start state after keys position key short played is moved =
+    (moved ∙ ap (λ m. (advance fuel m key).0) played
+        ∙ ap (λ k. (advance fuel (play fuel start (take position keys)) k).0) which
+        ∙ sym (play-next fuel start keys position short),
+      ap (λ m. (advance fuel m key).1) played
+        ∙ ap (λ k. (advance fuel (play fuel start (take position keys)) k).1) which)
+  where
+    found : (xs : List ℕ) (i x : ℕ) → get_elem? xs i ≡ some x → x ≡ get_or xs i 0
+    found [] i x never = absurd grind_qf
+    found (y ∷ ys) zero x is = grind_qf (is)
+    found (y ∷ ys) (suc i) x is = found ys i x is
+
+    which : key ≡ get_or keys position 0
+    which = found keys position key is

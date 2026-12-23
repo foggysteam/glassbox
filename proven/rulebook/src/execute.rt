@@ -1,0 +1,256 @@
+//! What each instruction does to the state.
+
+use crate::decode::{Condition, Instruction, Operation, Width, decode, sign_extend};
+use crate::state::{Fault, Outcome, RAM_START, State};
+
+/// Runs one instruction. A fault leaves the state as it was.
+pub fn step(state: &mut State) -> Outcome
+    ensures { (state.new, result) ≡ specs.step state.old }
+{
+    let pc = state.pc;
+    if pc % 4 != 0 || !in_ram(&state.ram, pc, 4) {
+        return Outcome::Fault(Fault::Fetch { address: pc });
+    }
+    let word = value_at(&state.ram, (pc - RAM_START) as usize, Width::Word);
+    match decode(word) {
+        Some(instruction) => execute(state, instruction),
+        None => Outcome::Fault(Fault::Illegal { word }),
+    }
+}
+
+fn execute(state: &mut State, instruction: Instruction) -> Outcome
+    ensures { (state.new, result) ≡ specs.execute state.old instruction }
+{
+    let pc = state.pc;
+    match instruction {
+        Instruction::LoadUpper { rd, value } => finish(state, rd, value),
+        Instruction::AddUpperToPc { rd, value } => finish(state, rd, pc.wrapping_add(value)),
+        Instruction::Jump { rd, offset } => jump(state, rd, pc.wrapping_add(offset)),
+        Instruction::JumpRegister { rd, rs1, offset } => {
+            // The lowest bit of the sum is cleared. `rs1` is read before `rd` is written.
+            let sum = read(state, rs1).wrapping_add(offset);
+            jump(state, rd, sum - sum % 2)
+        }
+        Instruction::Branch { condition, rs1, rs2, offset } => {
+            let taken = holds(condition, read(state, rs1), read(state, rs2));
+            let distance = if taken { offset } else { 4 };
+            jump(state, 0, pc.wrapping_add(distance))
+        }
+        Instruction::Load { width, signed, rd, rs1, offset } => {
+            let address = read(state, rs1).wrapping_add(offset);
+            load(state, width, signed, rd, address)
+        }
+        Instruction::Store { width, rs1, rs2, offset } => {
+            let address = read(state, rs1).wrapping_add(offset);
+            let value = read(state, rs2);
+            store(state, width, address, value)
+        }
+        Instruction::WithConstant { operation, rd, rs1, value } => {
+            let result = compute(operation, read(state, rs1), value);
+            finish(state, rd, result)
+        }
+        Instruction::WithRegister { operation, rd, rs1, rs2 } => {
+            let result = compute(operation, read(state, rs1), read(state, rs2));
+            finish(state, rd, result)
+        }
+        Instruction::Fence => skip(state, Outcome::Continue),
+        Instruction::SystemCall => skip(state, Outcome::SystemCall),
+        Instruction::Breakpoint => skip(state, Outcome::Breakpoint),
+    }
+}
+
+// ---- How an instruction ends
+
+/// Writes a result and moves on to the next instruction.
+fn finish(state: &mut State, rd: u32, value: u32) -> Outcome
+    ensures { (state.new, result) ≡ specs.finish state.old rd value }
+{
+    write(state, rd, value);
+    state.pc = state.pc.wrapping_add(4);
+    Outcome::Continue
+}
+
+fn skip(state: &mut State, outcome: Outcome) -> Outcome
+    ensures { (state.new, result) ≡ specs.skip state.old outcome }
+{
+    state.pc = state.pc.wrapping_add(4);
+    outcome
+}
+
+/// Goes to the target, and leaves the address of the next instruction in `rd`.
+fn jump(state: &mut State, rd: u32, target: u32) -> Outcome
+    ensures { (state.new, result) ≡ specs.jump state.old rd target }
+{
+    if target % 4 != 0 {
+        return Outcome::Fault(Fault::Jump { target });
+    }
+    let next = state.pc.wrapping_add(4);
+    write(state, rd, next);
+    state.pc = target;
+    Outcome::Continue
+}
+
+fn load(state: &mut State, width: Width, is_signed: bool, rd: u32, address: u32) -> Outcome
+    ensures { (state.new, result) ≡ specs.load state.old width is_signed rd address }
+{
+    if !in_ram(&state.ram, address, size(width)) {
+        return Outcome::Fault(Fault::Load { address });
+    }
+    let value = value_at(&state.ram, (address - RAM_START) as usize, width);
+    finish(state, rd, widened(value, width, is_signed))
+}
+
+fn store(state: &mut State, width: Width, address: u32, value: u32) -> Outcome
+    ensures { (state.new, result) ≡ specs.store state.old width address value }
+{
+    if !in_ram(&state.ram, address, size(width)) {
+        return Outcome::Fault(Fault::Store { address });
+    }
+    put_value(&mut state.ram, (address - RAM_START) as usize, width, value);
+    state.pc = state.pc.wrapping_add(4);
+    Outcome::Continue
+}
+
+// ---- Registers
+
+fn read(state: &State, register: u32) -> u32
+    ensures { result ≡ specs.read state.now register }
+{
+    if register == 0 {
+        return 0;
+    }
+    match state.registers.get(register as usize) {
+        Some(value) => *value,
+        None => 0,
+    }
+}
+
+/// A write to register 0 is ignored.
+fn write(state: &mut State, register: u32, value: u32)
+    ensures { state.new ≡ specs.machine state.old.pc (specs.written state.old.registers register value) state.old.ram }
+{
+    if register != 0 && register < 32 {
+        state.registers[register as usize] = value;
+    }
+}
+
+// ---- Arithmetic
+
+/// A register's value, read as two's complement.
+fn signed(value: u32) -> i64
+    ensures { result ≡ specs.signed value }
+{
+    i64::from(value.cast_signed())
+}
+
+/// The register value that stands for this number, modulo 2^32.
+fn wrap(number: i64) -> u32
+    ensures { result ≡ specs.wrap number }
+{
+    number.rem_euclid(0x1_0000_0000) as u32
+}
+
+fn holds(condition: Condition, a: u32, b: u32) -> bool
+    ensures { result ≡ specs.holds condition a b }
+{
+    match condition {
+        Condition::Equal => a == b,
+        Condition::NotEqual => a != b,
+        Condition::Less => signed(a) < signed(b),
+        Condition::GreaterOrEqual => signed(a) >= signed(b),
+        Condition::LessUnsigned => a < b,
+        Condition::GreaterOrEqualUnsigned => a >= b,
+    }
+}
+
+fn compute(operation: Operation, a: u32, b: u32) -> u32
+    ensures { result ≡ specs.compute operation a b }
+{
+    // A shift uses only the lowest 5 bits of its amount.
+    let amount = b % 32;
+    match operation {
+        Operation::Add => a.wrapping_add(b),
+        Operation::Subtract => a.wrapping_sub(b),
+        Operation::ShiftLeft => a << amount,
+        Operation::SetIfLess => u32::from(signed(a) < signed(b)),
+        Operation::SetIfLessUnsigned => u32::from(a < b),
+        Operation::Xor => a ^ b,
+        Operation::ShiftRight => a >> amount,
+        // On a signed number, `>>` rounds down.
+        Operation::ShiftRightSigned => wrap(signed(a) >> amount),
+        Operation::Or => a | b,
+        Operation::And => a & b,
+        Operation::Multiply => a.wrapping_mul(b),
+        Operation::MultiplyHigh => wrap((signed(a) * signed(b)) >> 32),
+        Operation::MultiplyHighSignedUnsigned => wrap((signed(a) * i64::from(b)) >> 32),
+        Operation::MultiplyHighUnsigned => ((u64::from(a) * u64::from(b)) >> 32) as u32,
+        // Division never faults: the manual gives an answer for a divisor of 0. The one signed
+        // overflow, -2^31 / -1, needs no case of its own, since 2^31 wraps to the right answer.
+        Operation::Divide => if b == 0 { u32::MAX } else { wrap(signed(a) / signed(b)) },
+        Operation::DivideUnsigned => if b == 0 { u32::MAX } else { a / b },
+        Operation::Remainder => if b == 0 { a } else { wrap(signed(a) % signed(b)) },
+        Operation::RemainderUnsigned => if b == 0 { a } else { a % b },
+    }
+}
+
+// ---- Memory. The lowest byte comes first, and any address will do.
+
+fn size(width: Width) -> u32
+    ensures { result ≡ specs.size width }
+{
+    match width {
+        Width::Byte => 1,
+        Width::Half => 2,
+        Width::Word => 4,
+    }
+}
+
+/// Whether `count` bytes from this address on are all in RAM. Addresses don't wrap around.
+fn in_ram(ram: &[u8], address: u32, count: u32) -> bool
+    ensures { result ≡ specs.in_ram ram.now address count }
+{
+    address >= RAM_START && u64::from(address - RAM_START) + u64::from(count) <= ram.len() as u64
+}
+
+fn value_at(ram: &[u8], at: usize, width: Width) -> u32
+    requires { at + specs.size width ≤ length ram.now }
+    ensures value { result ≡ specs.value_at ram.now at width }
+    ensures bound { result < 2 ^ (8 * specs.size width) }
+{
+    match width {
+        Width::Byte => u32::from(ram[at]),
+        Width::Half => u32::from(ram[at]) + 0x100 * u32::from(ram[at + 1]),
+        Width::Word => {
+            let low = u32::from(ram[at]) + 0x100 * u32::from(ram[at + 1]);
+            low + 0x1_0000 * u32::from(ram[at + 2]) + 0x100_0000 * u32::from(ram[at + 3])
+        }
+    }
+}
+
+fn put_value(ram: &mut [u8], at: usize, width: Width, value: u32)
+    requires { at + specs.size width ≤ length ram.old }
+    ensures { ram.new ≡ specs.with_value ram.old at width value }
+{
+    ram[at] = (value % 0x100) as u8;
+    match width {
+        Width::Byte => {}
+        Width::Half => ram[at + 1] = (value / 0x100 % 0x100) as u8,
+        Width::Word => {
+            ram[at + 1] = (value / 0x100 % 0x100) as u8;
+            ram[at + 2] = (value / 0x1_0000 % 0x100) as u8;
+            ram[at + 3] = (value / 0x100_0000 % 0x100) as u8;
+        }
+    }
+}
+
+fn widened(value: u32, width: Width, is_signed: bool) -> u32
+    requires { value < 2 ^ (8 * specs.size width) }
+    ensures { result ≡ specs.widened value width is_signed }
+{
+    // A whole word is as wide as a register, so its sign needs no copying.
+    match width {
+        Width::Byte => if is_signed { sign_extend(value, 8) } else { value },
+        Width::Half => if is_signed { sign_extend(value, 16) } else { value },
+        Width::Word => value,
+    }
+}

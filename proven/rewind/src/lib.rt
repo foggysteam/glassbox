@@ -1,0 +1,16 @@
+//! Plays a game, and goes back in it. The claim is that going back is exact: after any number of
+//! pictures, the machine has the same registers and the same RAM as it had the first time.
+//!
+//! A game gets nothing from outside but the keys, one set for each picture. So the state that it
+//! started with and the list of keys say everything, and any moment can be played again. Snapshots
+//! only save time.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod play;
+mod snapshot;
+mod tape;
+
+pub use play::advance;
+pub use tape::Tape;

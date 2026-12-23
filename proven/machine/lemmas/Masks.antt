@@ -1,0 +1,50 @@
+-- What the emulator's masks and shifts do to a number, as plain arithmetic.
+
+from Prim.Native.Nat use bit_and, bit_or, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from RattleIntegers.Integer use floor_div, modulo
+from Rattle.rulebook.specs.Rulebook use bits, signed
+from native.Bits use
+    bit_and-two-pow-sub-one, eq_of_test_bit-eq, mul-two-pow-bit_or, test_bit, test_bit-bit_and,
+    test_bit-div-two-pow, test_bit-mod-two-pow, test_bit-mul-two-pow, test_bit-two-pow-sub-one
+from native.Bool use ltb
+from std.Bool use cond
+from std.Path use ◌≡◌
+
+-- `word >> low & mask`, with a mask of `count` ones, is a field of the word.
+pub field : (word low count : ℕ) → bit_and (word / 2 ^ low) (2 ^ count - 1) ≡ bits word low count
+field word low count = bit_and-two-pow-sub-one count (word / 2 ^ low)
+
+-- word & 0x7f
+pub opcode_is : (word : ℕ) → bit_and word 127 ≡ bits word 0 7
+opcode_is word = omega (bit_and-two-pow-sub-one 7 word)
+
+-- A mask of `count` ones from bit `low` up keeps those bits in their place.
+pub masked : (x low count : ℕ)
+    → bit_and x ((2 ^ count - 1) * 2 ^ low) ≡ bits x low count * 2 ^ low
+masked x low count = eq_of_test_bit-eq _ _ same
+  where
+    same : (i : ℕ) → test_bit (bit_and x ((2 ^ count - 1) * 2 ^ low)) i
+        ≡ test_bit (bits x low count * 2 ^ low) i
+    same i = grind (test_bit-bit_and, test_bit-mul-two-pow, test_bit-two-pow-sub-one,
+        test_bit-mod-two-pow, test_bit-div-two-pow)
+
+-- `|` adds a number to one that is a multiple of a larger power of two.
+pub joined : (k high low : ℕ) → low < 2 ^ k → bit_or (high * 2 ^ k) low ≡ high * 2 ^ k + low
+joined = mul-two-pow-bit_or
+
+-- `(word.cast_signed() >> amount).cast_unsigned()`
+abbrev pub shifted : (word amount : ℕ) → ℕ
+shifted word amount = modulo (floor_div (signed word) (2 ^ amount)) (2 ^ 32)
+
+-- It copies the sign bit into the bits that the shift leaves empty.
+pub shifted-20 : (word : ℕ) → word < 2 ^ 32
+    → shifted word 20 ≡ cond (ltb word (2 ^ 31)) (word / 2 ^ 20) (word / 2 ^ 20 + 4294963200)
+shifted-20 word small = grind_qf
+
+pub shifted-19 : (word : ℕ) → word < 2 ^ 32
+    → shifted word 19 ≡ cond (ltb word (2 ^ 31)) (word / 2 ^ 19) (word / 2 ^ 19 + 4294959104)
+shifted-19 word small = grind_qf
+
+pub shifted-11 : (word : ℕ) → word < 2 ^ 32
+    → shifted word 11 ≡ cond (ltb word (2 ^ 31)) (word / 2 ^ 11) (word / 2 ^ 11 + 4292870144)
+shifted-11 word small = grind_qf

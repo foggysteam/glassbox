@@ -1,0 +1,70 @@
+//! A machine at one moment, kept as what differs from the machine at the start. Doom's data is half
+//! of its RAM and never changes, so a snapshot is much smaller than RAM.
+
+use std::marker::Model;
+
+use rulebook::State;
+
+ghost { from native.List use get_or };
+
+const PAGE: usize = 4096;
+
+#[derive(Drop)]
+pub struct Snapshot {
+    /// How many pictures came before it
+    pub count: usize,
+    pub pc: u32,
+    pub registers: [u32; 32],
+    /// The pages of RAM, where `None` stands for one that is as it was at the start
+    pub pages: Vec<Option<Vec<u8>>>,
+    ghost zero_register: { get_or registers 0 0 ≡ 0 },
+}
+
+impl Model for Snapshot {
+    ghost Value = { specs.Snapshot };
+    ghost Snapshot = { λ count pc registers pages. specs.snapshot count pc registers pages };
+}
+
+/// Takes a snapshot of `now`, after `count` pictures.
+pub fn take(start: &State, now: &State, count: usize) -> Snapshot
+    requires { length start.now.ram ≡ length now.now.ram }
+    ensures counted { result.count ≡ count }
+    ensures same_pc { result.pc ≡ now.now.pc }
+    ensures same_registers { result.registers ≡ now.now.registers }
+    ensures same_ram { specs.Describes result.pages start.now.ram now.now.ram }
+{
+    let mut pages = Vec::new();
+    let mut old = start.ram.as_slice();
+    let mut new = now.ram.as_slice();
+    while new.len() > 0 {
+        let size = if new.len() < PAGE { new.len() } else { PAGE };
+        let (old_page, old_rest) = old.split_at(size);
+        let (new_page, new_rest) = new.split_at(size);
+        pages.push(if old_page == new_page { None } else { Some(new_page.to_vec()) });
+        old = old_rest;
+        new = new_rest;
+    }
+    Snapshot { count, pc: now.pc, registers: now.registers, pages }
+}
+
+/// Gives back the machine that the snapshot was taken of.
+pub fn restore(snapshot: &Snapshot, start: &State) -> State
+    requires { length (specs.restored_ram snapshot.now.pages start.now.ram) ≡ length start.now.ram }
+    ensures { result ≡ specs.restored snapshot.now start.now }
+{
+    let mut ram = Vec::with_capacity(start.ram.len());
+    let mut old = start.ram.as_slice();
+    let mut index = 0;
+    while index < snapshot.pages.len() {
+        let size = if old.len() < PAGE { old.len() } else { PAGE };
+        let (old_page, old_rest) = old.split_at(size);
+        match &snapshot.pages[index] {
+            Some(page) => ram.extend_from_slice(page),
+            None => ram.extend_from_slice(old_page),
+        }
+        old = old_rest;
+        index += 1;
+    }
+    ram.extend_from_slice(old);
+    State { pc: snapshot.pc, registers: snapshot.registers, ram }
+}

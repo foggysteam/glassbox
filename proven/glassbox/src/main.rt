@@ -1,0 +1,208 @@
+//! Runs a RISC-V program on the emulator. It exits with the program's own status, with 1 if the
+//! program stopped in any other way, or with 2 if it could not start.
+
+#![targets("x86_64-linux")]
+
+use std::io::Write;
+
+use rulebook::{Fault, RAM_START};
+use runner::elf::{self, Error};
+use runner::host::{Computer, Engine, Event};
+
+const USAGE: &str = "\
+usage: glassbox PROGRAM [--data FILE] [--engine NAME] [--ram MEGABYTES]
+                [--limit INSTRUCTIONS] [--profile FILE]
+
+Runs a RISC-V (RV32IM) program. The engines are `machine`, the emulator; `rulebook`,
+which defines what is right; `lockstep`, both at once, compared after every instruction; and
+`blocks`, the emulator with proven machine code. The data goes at the end of RAM. A profile counts
+how often each instruction ran, for `tools/blocks.py`.";
+
+#[derive(Drop)]
+struct Options {
+    program: String,
+    data: Option<String>,
+    engine: Engine,
+    ram_size: usize,
+    limit: u64,
+    profile: Option<String>,
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let options = match read_options() {
+        Ok(options) => options,
+        Err(message) => {
+            eprintln!("{message}\n\n{USAGE}");
+            return 2;
+        }
+    };
+    let Ok(file) = std::fs::read(options.program.as_str()) else {
+        eprintln!("{}: it can't be read", options.program);
+        return 2;
+    };
+    let data = match &options.data {
+        None => Vec::new(),
+        Some(path) => match std::fs::read(path.as_str()) {
+            Ok(data) => data,
+            Err(_) => {
+                eprintln!("{path}: it can't be read");
+                return 2;
+            }
+        },
+    };
+    let state = match elf::load(&file, &data, options.ram_size) {
+        Ok(state) => state,
+        Err(error) => {
+            eprintln!("{}: {}", options.program, explain(error));
+            return 2;
+        }
+    };
+
+    let mut computer = Computer::new(state, options.engine);
+    if options.profile.is_some() {
+        computer.profile = Some(Vec::zeroed(options.ram_size / 4));
+    }
+    let end = run(&mut computer, options.limit);
+    if let Some(path) = &options.profile {
+        if let Some(counts) = &computer.profile {
+            if write_profile(path.as_str(), counts).is_err() {
+                eprintln!("{path}: it can't be written");
+                return 2;
+            }
+        }
+    }
+    eprintln!("[{} instructions]", computer.clock);
+    if !computer.ram_agrees() {
+        eprintln!("the two machines have different RAM at the end");
+        return 1;
+    }
+    finish(end, computer.state.pc)
+}
+
+/// Writes the address and the count of each instruction that ran.
+#[unconfined]
+fn write_profile(path: &str, counts: &[u64]) -> std::io::Result<()> {
+    let mut text = String::new();
+    let mut address = RAM_START;
+    for count in counts {
+        if *count > 0 {
+            text.push_str(format!("{address:08x} {count}\n").as_str());
+        }
+        address = address.wrapping_add(4);
+    }
+    std::fs::write(path, text.as_bytes())
+}
+
+/// Runs the program to its end, and prints what it writes.
+#[unconfined]
+fn run(computer: &mut Computer, limit: u64) -> Event {
+    loop {
+        let event = computer.run(limit);
+        match event {
+            Event::Print { start, count } => {
+                if let Some(bytes) = computer.bytes(start, count) {
+                    // Nothing useful is left to do if our own output is closed.
+                    let _ = std::io::stdout().write_all(bytes);
+                }
+            }
+            // A terminal has no room for pictures. `arcade` shows them.
+            Event::Frame { .. } => {}
+            _ => return event,
+        }
+    }
+}
+
+/// Says how the program ended, and gives the exit status for that.
+#[unconfined]
+fn finish(end: Event, pc: u32) -> u8 {
+    match end {
+        // Linux keeps only the lowest byte too.
+        Event::Exit { code } => return (code % 256) as u8,
+        Event::Print { .. } | Event::Frame { .. } => {}
+        Event::Breakpoint => eprintln!("stopped at a breakpoint before {pc:#x}"),
+        Event::OutOfTime => eprintln!("out of time at {pc:#x}"),
+        Event::Disagreement { pc } => eprintln!("the two machines disagree on {pc:#x}"),
+        Event::Fault(fault) => match fault {
+            Fault::Fetch { address } => eprintln!("there is no instruction at {address:#x}"),
+            Fault::Illegal { word } => eprintln!("illegal instruction {word:#010x} at {pc:#x}"),
+            Fault::Jump { target } => eprintln!("misaligned jump to {target:#x} at {pc:#x}"),
+            Fault::Load { address } => eprintln!("load outside RAM, from {address:#x} at {pc:#x}"),
+            Fault::Store { address } => eprintln!("store outside RAM, to {address:#x} at {pc:#x}"),
+        },
+    }
+    1
+}
+
+fn explain(error: Error) -> &'static str {
+    match error {
+        Error::TooMuchRam => "that is more RAM than a program can address",
+        Error::NotElf => "not a 32-bit little-endian ELF file",
+        Error::NotRiscV => "not a RISC-V program",
+        Error::NotExecutable => "not a statically linked executable",
+        Error::CutShort => "the file is cut short",
+        Error::DoesNotFit { address: _ } => "a segment does not fit in RAM",
+        Error::TooMuchData => "the data does not fit in RAM",
+    }
+}
+
+#[unconfined]
+fn read_options() -> Result<Options, &'static str> {
+    let mut arguments = std::env::args();
+    let _path = arguments.next();
+    let mut program = None;
+    let mut data = None;
+    let mut engine = Engine::Machine;
+    let mut megabytes: usize = 16;
+    let mut limit = u64::MAX;
+    let mut profile = None;
+    while let Some(argument) = arguments.next() {
+        match argument.as_str() {
+            "--engine" => {
+                let Some(name) = arguments.next() else { return Err("--engine needs a name") };
+                engine = match name.as_str() {
+                    "machine" => Engine::Machine,
+                    "rulebook" => Engine::Rulebook,
+                    "lockstep" => Engine::Lockstep,
+                    "blocks" => Engine::Blocks,
+                    _ => return Err("there is no such engine"),
+                };
+            }
+            "--data" => {
+                let Some(path) = arguments.next() else { return Err("--data needs a file") };
+                data = Some(path);
+            }
+            "--profile" => {
+                let Some(path) = arguments.next() else { return Err("--profile needs a file") };
+                profile = Some(path);
+            }
+            "--ram" => {
+                megabytes = match number(arguments.next()) {
+                    Some(count @ 1..=2048) => count as usize,
+                    _ => return Err("--ram has to be from 1 to 2048"),
+                };
+            }
+            "--limit" => {
+                let Some(count) = number(arguments.next()) else {
+                    return Err("--limit needs a whole number")
+                };
+                limit = count;
+            }
+            text => {
+                if text.as_bytes().starts_with(b"-") {
+                    return Err("there is no such option");
+                }
+                if program.is_some() {
+                    return Err("only one program can run at a time");
+                }
+                program = Some(String::from(text));
+            }
+        }
+    }
+    let Some(program) = program else { return Err("no program was given") };
+    Ok(Options { program, data, engine, ram_size: megabytes.saturating_mul(0x10_0000), limit, profile })
+}
+
+fn number(argument: Option<String>) -> Option<u64> {
+    argument?.as_str().parse::<u64>().ok()
+}

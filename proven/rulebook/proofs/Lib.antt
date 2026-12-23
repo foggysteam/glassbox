@@ -1,0 +1,37 @@
+-- What the default tactic leaves open. It proves the rest.
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+from Rattle.core.specs.Lemmas.Auto use with_elements, with_powers
+use Rattle.rulebook.crate.needs as needs
+from Rattle.rulebook.specs.Lemmas.Lists use set-past
+
+pub decode-bits-nonzero_rem-result {𝓁} : needs.decode-bits-nonzero_rem-result-goal {𝓁}
+decode-bits-nonzero_rem-result known = grind (with_powers)
+
+pub decode-bits-returns {𝓁} : needs.decode-bits-returns-goal {𝓁}
+decode-bits-returns known = grind (with_powers)
+
+pub decode-sign_extend-overflow_sub-result {𝓁} : needs.decode-sign_extend-overflow_sub-result-goal {𝓁}
+decode-sign_extend-overflow_sub-result known = grind (with_powers)
+
+pub decode-sign_extend-overflow_add-result {𝓁} : needs.decode-sign_extend-overflow_add-result-goal {𝓁}
+decode-sign_extend-overflow_add-result known = grind (with_powers)
+
+pub decode-sign_extend-returns {𝓁} : needs.decode-sign_extend-returns-goal {𝓁}
+decode-sign_extend-returns known = grind (with_powers)
+
+pub execute-read-returns {𝓁} : needs.execute-read-returns-goal {𝓁}
+execute-read-returns known = grind (with_elements)
+
+pub execute-write-returns {𝓁} : needs.execute-write-returns-goal {𝓁}
+execute-write-returns known = grind (with_elements, set-past)
+
+pub execute-value_at-returns {𝓁} : needs.execute-value_at-returns-goal {𝓁}
+execute-value_at-returns known = grind (with_elements)
+
+pub state-impl-State-new-invariant_of-result {𝓁} : needs.state-impl-State-new-invariant_of-result-goal {𝓁}
+state-impl-State-new-invariant_of-result known = grind (with_elements)

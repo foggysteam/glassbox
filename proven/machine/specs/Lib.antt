@@ -1,0 +1,24 @@
+-- What the emulator's own contracts need beyond the rulebook.
+
+pub mod Lemmas
+
+from Prim.Native.Nat use ℕ, ◌-◌
+from Rattle.rulebook.specs.Rulebook use
+    Add, And, Operation, Or, SetIfLess, SetIfLessUnsigned, ShiftLeft, ShiftRight, ShiftRightSigned,
+    Subtract, Xor
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, ◌&&◌
+
+-- Which operation `alu` performs. `other` is the bit that tells two of them from their siblings.
+abbrev pub alu_operation : (funct3 : ℕ) (other : Bool) → Operation
+alu_operation funct3 other =
+    cond (eqb funct3 0) (cond other Subtract Add)
+      (cond (eqb funct3 1) ShiftLeft
+        (cond (eqb funct3 2) SetIfLess
+          (cond (eqb funct3 3) SetIfLessUnsigned
+            (cond (eqb funct3 4) Xor
+              (cond (eqb funct3 5) (cond other ShiftRightSigned ShiftRight)
+                (cond (eqb funct3 6) Or And))))))
+
+abbrev pub fits : (at count ram : ℕ) → Bool
+fits at count ram = ltb at ram && leb count (ram - at)

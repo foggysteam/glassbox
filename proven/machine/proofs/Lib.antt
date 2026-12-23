@@ -1,0 +1,109 @@
+-- What the default tactic leaves open. It proves the rest.
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use bit_and, ◌/◌, ◌^◌
+from std.Logic use inl, inr
+from std.Path use ◌≡◌
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+from Rattle.core.specs.Lemmas.Auto use with_elements
+use Rattle.machine.crate.needs as needs
+from Rattle.machine.specs.Lemmas.Arithmetic use alu_is, multiply_or_divide_is
+from Rattle.machine.specs.Lemmas.Immediates use branch_offset_is, jump_offset_is, store_offset_is, upper_is
+from Rattle.machine.specs.Lemmas.Instructions use
+    branch_apart, emulated_as, every_step, every_word, jump_apart, register_jump_apart, with_constant_apart, with_register_apart
+from Rattle.machine.specs.Lemmas.Masks use opcode_is
+from Rattle.machine.specs.Lemmas.Memory use
+    fits_is, half_is, misaligned_is, offset_is, widened_byte_is, widened_half_is, word_is
+from Rattle.rulebook.specs.Rulebook use machine, run_word
+from native.Bits use bit_and-two-pow-sub-one
+
+pub rd-returns {𝓁} : needs.rd-returns-goal {𝓁}
+rd-returns known = bit_and-two-pow-sub-one 5 _
+
+pub funct3-returns {𝓁} : needs.funct3-returns-goal {𝓁}
+funct3-returns known = bit_and-two-pow-sub-one 3 _
+
+pub read-returns {𝓁} : needs.read-returns-goal {𝓁}
+read-returns known =
+    grind (with_elements, bit_and-two-pow-sub-one 5 (known.args.word / 2 ^ known.args.low))
+
+pub with_constant-returns {𝓁} : needs.with_constant-returns-goal {𝓁}
+with_constant-returns known = grind (alu_is)
+
+pub with_register-returns {𝓁} : needs.with_register-returns-goal {𝓁}
+with_register-returns known = grind (alu_is, multiply_or_divide_is)
+
+pub load-returns {𝓁} : needs.load-returns-goal {𝓁}
+load-returns known = grind (with_elements, fits_is, offset_is, widened_byte_is, widened_half_is)
+
+pub store-returns {𝓁} : needs.store-returns-goal {𝓁}
+store-returns known = grind (with_elements, fits_is, offset_is)
+
+pub run-returns-then-not-fits {𝓁} : needs.run-returns-then-not-fits-goal {𝓁}
+run-returns-then-not-fits known =
+    grind (every_step (machine known.args.pc known.args.registers.old known.args.ram.old))
+
+pub run-returns {𝓁} : needs.run-returns-goal {𝓁}
+run-returns known =
+    let pc = known.args.pc in
+    let ram = known.args.ram.old in
+    grind (misaligned_is pc, fits_is ram pc 4, offset_is pc)
+
+pub run_word-returns {𝓁} : needs.run_word-returns-goal {𝓁}
+run_word-returns known =
+    let pc = known.args.pc in
+    let registers = known.args.registers.old in
+    let ram = known.args.ram.old in
+    let word = known.args.word in
+    let m = machine pc registers ram in
+    let is : emulated_as (bit_and word 127) m word ≡ run_word m word =
+      grind only (every_word m word, opcode_is word, known.requires, known.ranges.word) in
+    elim known.match-word.branch [
+      | inl way ↦ grind only (is, known.end-ram, way, upper_is word, known.ranges.word)
+      | inr (inl way) ↦ grind only (is, known.end-ram, way, upper_is word, known.ranges.word)
+      | inr (inr (inl way)) ↦ grind only (is, known.end-ram, way, jump_apart pc registers ram)
+      | inr (inr (inr (inl way))) ↦
+          grind only (is, known.end-ram, way, register_jump_apart pc registers ram word)
+      | inr (inr (inr (inr (inl way)))) ↦
+          grind only (is, known.end-ram, way, branch_apart pc registers ram word)
+      | inr (inr (inr (inr (inr (inl way))))) ↦ grind only (is, known.end-ram, way)
+      | inr (inr (inr (inr (inr (inr (inl way)))))) ↦ grind only (is, known.end-ram, way)
+      | inr (inr (inr (inr (inr (inr (inr (inl way))))))) ↦
+          grind only (is, known.end-ram, way, with_constant_apart pc registers ram word)
+      | inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))) ↦
+          grind only (is, known.end-ram, way, with_register_apart pc registers ram word)
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way))))))))) ↦
+          grind only (is, known.end-ram, way)
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))))) ↦
+          grind only (is, known.end-ram, way)
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr way)))))))))) ↦
+          grind only (is, known.end-ram, way)
+    ]
+
+pub jump-returns-then-target-ne0 {𝓁} : needs.jump-returns-then-target-ne0-goal {𝓁}
+jump-returns-then-target-ne0 known = grind (misaligned_is known.args.target)
+
+pub jump-returns {𝓁} : needs.jump-returns-goal {𝓁}
+jump-returns known = grind (misaligned_is known.args.target)
+
+pub alu-returns {𝓁} : needs.alu-returns-goal {𝓁}
+alu-returns known = grind (alu_is known.args.funct3 known.args.other known.args.a known.args.b known.requires)
+
+pub jump_offset-returns {𝓁} : needs.jump_offset-returns-goal {𝓁}
+jump_offset-returns known = grind (jump_offset_is known.args.word)
+
+pub branch_offset-returns {𝓁} : needs.branch_offset-returns-goal {𝓁}
+branch_offset-returns known = grind (branch_offset_is known.args.word)
+
+pub store_offset-returns {𝓁} : needs.store_offset-returns-goal {𝓁}
+store_offset-returns known = grind (store_offset_is known.args.word)
+
+pub read_half-returns {𝓁} : needs.read_half-returns-goal {𝓁}
+read_half-returns known = grind (with_elements, half_is)
+
+pub read_word-returns {𝓁} : needs.read_word-returns-goal {𝓁}
+read_word-returns known = grind (with_elements, word_is)

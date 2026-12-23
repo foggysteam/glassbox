@@ -1,0 +1,30 @@
+-- Multiplication and division, where the emulator computes in 64 bits or wraps at 32.
+
+from Prim.Native.Nat use bit_and, suc, ℕ, ◌%◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleIntegers.Integer use floor_div, magnitude, modulo, negsuc, pos, ℤ
+from Rattle.rulebook.specs.Rulebook use signed, wrap
+from native.Bits use bit_and-two-pow-sub-one
+from std.Path use ◌≡◌
+
+-- b & 31
+pub amount_is : (b : ℕ) → bit_and b 31 ≡ b % 32
+amount_is b = bit_and-two-pow-sub-one 5 b
+
+-- Going to signed and back changes nothing.
+pub there_and_back : (n : ℕ) → n < 2 ^ 32 → wrap (signed n) ≡ n
+there_and_back n small = grind_qf
+
+-- The upper half of a 64-bit product, whatever its sign: `(it.cast_unsigned() >> 32) as u32`
+pub high_is : (product : ℤ)
+    → modulo product (2 ^ 64) / 2 ^ 32 ≡ wrap (floor_div product (2 ^ 32))
+high_is (pos m) = omega
+high_is (negsuc m) = omega
+
+-- `wrapping_div` and `wrapping_rem` wrap their result to 32 bits, as the rulebook does.
+pub wrapped_is : (number : ℤ) → wrap (signed (wrap number)) ≡ wrap number
+wrapped_is (pos m) = there_and_back (m % 2 ^ 32) omega
+wrapped_is (negsuc m) = there_and_back (2 ^ 32 - suc (m % 2 ^ 32)) omega
+
+-- No product of two registers overflows an `i64`.
+pub magnitude-signed : (a : ℕ) → a < 2 ^ 32 → magnitude (signed a) ≤ 2 ^ 31
+magnitude-signed a small = grind_qf

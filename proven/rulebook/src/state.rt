@@ -1,0 +1,83 @@
+//! Everything there is to know about the machine at one moment.
+
+use std::marker::Model;
+
+ghost { from native.List use get_or, replicate };
+
+/// The address of the first byte of RAM.
+pub const RAM_START: u32 = 0x8000_0000;
+
+/// The most RAM that fits between `RAM_START` and the end of the address space.
+pub const RAM_LIMIT: usize = 0x8000_0000;
+
+#[derive(Clone, Drop, PartialEq)]
+pub struct State {
+    /// The address of the next instruction.
+    pub pc: u32,
+    /// Register 0 always holds zero.
+    pub registers: [u32; 32],
+    /// The byte at index `i` has the address `RAM_START + i`.
+    pub ram: Vec<u8>,
+    ghost zero_register: { get_or registers 0 0 ≡ 0 },
+    ghost addressable: { length ram ≤ 2 ^ 31 },
+}
+
+/// Contracts see a `State` as the rulebook's `Machine`.
+impl Model for State {
+    ghost Value = { specs.Machine };
+    ghost State = { λ pc registers ram. specs.machine pc registers ram };
+}
+
+impl State {
+    /// A machine with zeroed registers and RAM, about to run the first word of its RAM.
+    pub fn new(ram_size: usize) -> State
+        requires { ram_size ≤ 2 ^ 31 }
+        ensures { result ≡ specs.machine specs.ram_start (replicate 32 0) (replicate ram_size 0) }
+    {
+        State { pc: RAM_START, registers: [0; 32], ram: Vec::zeroed(ram_size) }
+    }
+}
+
+/// What happened when the machine tried to run one instruction.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// The instruction ran.
+    Continue,
+    /// `ecall` ran: the program asks its host for something. `pc` is already past it.
+    SystemCall,
+    /// `ebreak` ran. `pc` is already past it.
+    Breakpoint,
+    /// The instruction could not run, and the state is exactly as it was before.
+    Fault(Fault),
+}
+
+impl Model for Outcome {
+    ghost Value = { specs.Outcome };
+    ghost Continue = { specs.Continue };
+    ghost SystemCall = { specs.CalledHost };
+    ghost Breakpoint = { specs.HitBreakpoint };
+    ghost Fault = { λ fault. specs.Faulted fault };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Fault {
+    /// `pc` is outside RAM or not a multiple of 4.
+    Fetch { address: u32 },
+    /// This word is not an RV32IM instruction.
+    Illegal { word: u32 },
+    /// A jump or a taken branch to an address that is not a multiple of 4.
+    Jump { target: u32 },
+    /// A load that is not entirely inside RAM.
+    Load { address: u32 },
+    /// A store that is not entirely inside RAM.
+    Store { address: u32 },
+}
+
+impl Model for Fault {
+    ghost Value = { specs.Fault };
+    ghost Fetch = { λ address. specs.BadFetch address };
+    ghost Illegal = { λ word. specs.BadWord word };
+    ghost Jump = { λ target. specs.BadJump target };
+    ghost Load = { λ address. specs.BadLoad address };
+    ghost Store = { λ address. specs.BadStore address };
+}

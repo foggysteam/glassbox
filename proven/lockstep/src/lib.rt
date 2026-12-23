@@ -1,0 +1,175 @@
+//! Looks for any state in which the emulator and the rulebook disagree. Unlike a run of a real
+//! program, these tests compare the whole state, RAM included, after every instruction.
+//!
+//! Once the contract of `machine::step` is proved, none of them can fail.
+
+#![targets("x86_64-linux")]
+
+use rulebook::{Outcome, RAM_START, State, decode};
+
+const RAM_SIZE: u32 = 4096;
+
+/// Values at which arithmetic tends to go wrong, and addresses around both ends of RAM.
+const CORNERS: [u32; 18] = [
+    0, 1, 2, 3, 4, 31, 32, 0xff, 0x7fff, 0x8000, 0xffff, 0x7fff_ffff, 0xffff_ffff, 0xffff_fffe,
+    0x8000_0000, 0x8000_0001, 0x8000_0ffe, 0x7fff_fffe,
+];
+
+const OPCODES: [u32; 11] = [0x37, 0x17, 0x6f, 0x67, 0x63, 0x03, 0x23, 0x13, 0x33, 0x0f, 0x73];
+
+/// The values of funct7 that mean something.
+const FUNCT7: [u32; 3] = [0, 1, 0x20];
+
+/// Xorshift: the same numbers on every run, so that a failure can be repeated.
+#[derive(Drop)]
+struct Random {
+    seed: u64,
+}
+
+impl Random {
+    fn next(&mut self) -> u32 {
+        self.seed ^= self.seed << 13;
+        self.seed ^= self.seed >> 7;
+        self.seed ^= self.seed << 17;
+        (self.seed >> 32) as u32
+    }
+
+    /// The limit can't be 0.
+    fn below(&mut self, limit: u32) -> u32 {
+        self.next() % limit
+    }
+
+    fn value(&mut self) -> u32 {
+        match self.below(4) {
+            0 => self.next(),
+            1 => RAM_START + self.below(RAM_SIZE),
+            _ => CORNERS[self.below(18) as usize],
+        }
+    }
+
+    /// A word that is usually an instruction.
+    fn word(&mut self) -> u32 {
+        let word = self.next() & !0x7f | OPCODES[self.below(11) as usize];
+        match self.below(8) {
+            0 => self.next(),
+            1 => 0x73 | self.below(2) << 20,
+            // Most random values of funct7 mean nothing, so pick one that does.
+            2..=5 => word & 0x01ff_ffff | FUNCT7[self.below(3) as usize] << 25,
+            _ => word,
+        }
+    }
+
+    fn state(&mut self) -> State {
+        let mut state = State::new(RAM_SIZE as usize);
+        for register in 1..32usize {
+            state.registers[register] = self.value();
+        }
+        for index in 0..RAM_SIZE / 4 {
+            put(&mut state, RAM_START + index * 4, self.word());
+        }
+        state
+    }
+}
+
+/// Writes a word at an address that has to be in RAM.
+fn put(state: &mut State, address: u32, word: u32) {
+    let at = (address - RAM_START) as usize;
+    let bytes = word.to_le_bytes();
+    state.ram[at] = bytes[0];
+    state.ram[at + 1] = bytes[1];
+    state.ram[at + 2] = bytes[2];
+    state.ram[at + 3] = bytes[3];
+}
+
+/// Runs one instruction on both, and gives what happened.
+#[unconfined]
+fn step_both(emulated: &mut State, defined: &mut State) -> Outcome {
+    let pc = defined.pc;
+    let expected = rulebook::step(defined);
+    let outcome = machine::step(emulated);
+    if outcome != expected || *emulated != *defined {
+        eprintln!("disagreement at {pc:#x}");
+        eprintln!("the rulebook has pc {:#x} and registers {:?}", defined.pc, defined.registers);
+        eprintln!("the emulator has pc {:#x} and registers {:?}", emulated.pc, emulated.registers);
+        panic!();
+    }
+    outcome
+}
+
+/// Every opcode, funct3 and funct7, legal or not.
+#[test]
+#[unconfined]
+fn every_encoding() {
+    let mut random = Random { seed: 0x9e37_79b9_7f4a_7c15 };
+    let mut legal: u32 = 0;
+    for _ in 0..8u32 {
+        let start = random.state();
+        let mut emulated = start.clone();
+        let mut defined = start.clone();
+        for code in 0..0x2_0000u32 {
+            let fields = code & 0x7f | (code >> 7 & 7) << 12 | code >> 10 << 25;
+            let word = fields | random.next() & 0x01ff_8f80;
+            prepare(&mut emulated, &start, word);
+            prepare(&mut defined, &start, word);
+            let _ = step_both(&mut emulated, &mut defined);
+            if decode(word).is_some() {
+                legal += 1;
+            }
+        }
+    }
+    assert!(legal > 8000);
+}
+
+/// Gives a state its first registers again, and this word to run.
+fn prepare(state: &mut State, start: &State, word: u32) {
+    state.pc = RAM_START + 1024;
+    state.registers = start.registers;
+    put(state, RAM_START + 1024, word);
+}
+
+/// Every operation on every pair of corner values.
+#[test]
+#[unconfined]
+fn every_corner() {
+    let mut start = State::new(RAM_SIZE as usize);
+    for funct7 in FUNCT7 {
+        for funct3 in 0..8u32 {
+            for opcode in [0x33u32, 0x63, 0x03, 0x23] {
+                let word = funct7 << 25 | 2 << 20 | 1 << 15 | funct3 << 12 | 3 << 7 | opcode;
+                put(&mut start, RAM_START, word);
+                for a in CORNERS {
+                    for b in CORNERS {
+                        start.registers[1] = a;
+                        start.registers[2] = b;
+                        let _ = step_both(&mut start.clone(), &mut start.clone());
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Programs of random instructions, which also overwrite themselves.
+#[test]
+#[unconfined]
+fn random_programs() {
+    let mut random = Random { seed: 0x0123_4567_89ab_cdef };
+    let mut ran: u32 = 0;
+    let mut faults: u32 = 0;
+    for _ in 0..20_000u32 {
+        let mut emulated = random.state();
+        let mut defined = emulated.clone();
+        for _ in 0..200u32 {
+            if let Outcome::Fault(_) = step_both(&mut emulated, &mut defined) {
+                // Skip what can't run, to get further into the program.
+                faults += 1;
+                let pc = RAM_START + random.below(RAM_SIZE / 4) * 4;
+                emulated.pc = pc;
+                defined.pc = pc;
+            } else {
+                ran += 1;
+            }
+        }
+    }
+    assert!(ran > 1_000_000 && faults > 100_000);
+}

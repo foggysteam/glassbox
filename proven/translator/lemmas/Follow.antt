@@ -1,0 +1,601 @@
+-- What `follow` does is a run of the rulebook's steps: as many as it says, and none of them stops.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.rulebook.specs.Rulebook use
+    AddUpperToPc, Branch, Breakpoint, Byte, Condition, Continue, Fence, Half, Instruction, Jump,
+    JumpRegister, Load, LoadUpper, Machine, Operation, Outcome, Store, SystemCall, Width,
+    WithConstant, WithRegister, Word, add, bits, branch_offset, condition_of, decode, decode_as,
+    execute, finish, holds, in_ram, jump, jump_offset, load, load_of, machine, operation_of,
+    plain_operation_of, ram_start, read, shift_of, sign_extend, size, step, store, store_of,
+    store_offset, value_at, widened, with_value, written
+from Rattle.translator.specs use Did, IsPlace, Sound, holds_code, steps
+from Rattle.translator.specs.Lemmas.Values use compute-lt
+from Rattle.translator.specs.Translate use
+    answer, ends, follow, is_aligned, ready, touches
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, get_or-set-ne, get_or-set_same, length, length-set, set
+from native.Nat use mod-lt, zero-add
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Lists
+
+pub length-written : (xs : List ℕ) (r value : ℕ) → length (written xs r value) ≡ length xs
+length-written xs r value = grind (length-set {A = ℕ})
+
+pub get_or-written : (xs : List ℕ) (r value i : ℕ) → r < length xs
+    → get_or (written xs r value) i 0 ≡ cond (eqb r 0) (get_or xs i 0) (cond (eqb i r) value (get_or xs i 0))
+get_or-written xs r value i is_in =
+    let cases : (i ≡ r) ⊎ (r ≡ i → ⊥) = omega in
+    elim cases [
+      | inl is_same ↦ grind_qf (get_or-set_same xs r value 0 is_in, is_same)
+      | inr is_other ↦ grind_qf (get_or-set-ne xs r i value 0 is_other, is_other)
+    ]
+
+pub get_or-set : (xs : List ℕ) (r value i : ℕ) → r < length xs
+    → get_or (set xs r value) i 0 ≡ cond (eqb i r) value (get_or xs i 0)
+get_or-set xs r value i is_in =
+    let cases : (i ≡ r) ⊎ (r ≡ i → ⊥) = omega in
+    elim cases [
+      | inl is_same ↦ grind_qf (get_or-set_same xs r value 0 is_in, is_same)
+      | inr is_other ↦ grind_qf (get_or-set-ne xs r i value 0 is_other, is_other)
+    ]
+
+-- The bytes that a store leaves, one by one
+abbrev pub stored_byte : (ram : List ℕ) (at : ℕ) → Width → (value i : ℕ) → ℕ
+stored_byte ram at width value i =
+    cond (leb at i && ltb i (at + size width)) (value / 2 ^ (8 * (i - at)) % 2 ^ 8) (get_or ram i 0)
+
+pub length-with_value : (ram : List ℕ) (at : ℕ) (width : Width) (value : ℕ)
+    → length (with_value ram at width value) ≡ length ram
+length-with_value ram at Byte value = grind (length-set {A = ℕ})
+length-with_value ram at Half value = grind (length-set {A = ℕ})
+length-with_value ram at Word value = grind (length-set {A = ℕ})
+
+pub get_or-with_value : (ram : List ℕ) (at : ℕ) (width : Width) (value i : ℕ)
+    → at + size width ≤ length ram
+    → get_or (with_value ram at width value) i 0 ≡ stored_byte ram at width value i
+get_or-with_value ram at Byte value i fits = grind_qf (get_or-set ram at (value % 2 ^ 8) i omega)
+get_or-with_value ram at Half value i fits =
+    let one = set ram at (value % 2 ^ 8) in
+    let far : length one ≡ length ram = length-set _ _ _ in
+    let cases : (i ≡ at) ⊎ (i ≡ at + 1) ⊎ (i < at ⊎ at + 2 ≤ i) = omega in
+    let first = get_or-set ram at (value % 2 ^ 8) i omega in
+    let second = get_or-set one (at + 1) (value / 2 ^ 8 % 2 ^ 8) i omega in
+    elim cases [
+      | inl is ↦ grind_qf (first, second, is)
+      | inr (inl is) ↦ grind_qf (first, second, is)
+      | inr (inr is) ↦ grind_qf (first, second, is)
+    ]
+get_or-with_value ram at Word value i fits =
+    let one = set ram at (value % 2 ^ 8) in
+    let two = set one (at + 1) (value / 2 ^ 8 % 2 ^ 8) in
+    let three = set two (at + 2) (value / 2 ^ 16 % 2 ^ 8) in
+    let far1 : length one ≡ length ram = length-set _ _ _ in
+    let far2 : length two ≡ length ram = length-set _ _ _ ∙ far1 in
+    let far3 : length three ≡ length ram = length-set _ _ _ ∙ far2 in
+    let cases : (i ≡ at) ⊎ (i ≡ at + 1) ⊎ (i ≡ at + 2) ⊎ (i ≡ at + 3) ⊎ (i < at ⊎ at + 4 ≤ i) = omega in
+    let b1 = get_or-set ram at (value % 2 ^ 8) i omega in
+    let b2 = get_or-set one (at + 1) (value / 2 ^ 8 % 2 ^ 8) i omega in
+    let b3 = get_or-set two (at + 2) (value / 2 ^ 16 % 2 ^ 8) i omega in
+    let b4 = get_or-set three (at + 3) (value / 2 ^ 24 % 2 ^ 8) i omega in
+    elim cases [
+      | inl is ↦ grind_qf (b1, b2, b3, b4, is)
+      | inr (inl is) ↦ grind_qf (b1, b2, b3, b4, is)
+      | inr (inr (inl is)) ↦ grind_qf (b1, b2, b3, b4, is)
+      | inr (inr (inr (inl is))) ↦ grind_qf (b1, b2, b3, b4, is)
+      | inr (inr (inr (inr is))) ↦ grind_qf (b1, b2, b3, b4, is)
+    ]
+
+-- ---- Soundness
+
+pub read-lt : (m : Machine) (r : ℕ) → Sound m → read m r < 2 ^ 32
+read-lt m r sound = grind_qf (sound.are_words r)
+
+pub writes_sound : (m : Machine) (pc rd value : ℕ) → Sound m → rd < 32 → value < 2 ^ 32
+    → Sound (machine pc (written m.registers rd value) m.ram)
+writes_sound m pc rd value sound small fits = record {
+  registers = length-written m.registers rd value ∙ sound.registers;
+  are_words = λ r. grind_qf (get_or-written m.registers rd value r (omega sound.registers), sound.are_words r);
+  are_bytes = sound.are_bytes;
+  addressable = sound.addressable;
+}
+
+-- What decoding promises of an instruction's numbers
+abbrev pub Fits : Instruction → Type 0
+Fits (LoadUpper rd value) = rd < 32 × value < 2 ^ 32
+Fits (AddUpperToPc rd value) = rd < 32 × value < 2 ^ 32
+Fits (Jump rd offset) = rd < 32 × offset < 2 ^ 32
+Fits (JumpRegister rd rs1 offset) = rd < 32 × rs1 < 32 × offset < 2 ^ 32
+Fits (Branch _ rs1 rs2 offset) = rs1 < 32 × rs2 < 32 × offset < 2 ^ 32
+Fits (Load _ _ rd rs1 offset) = rd < 32 × rs1 < 32 × offset < 2 ^ 32
+Fits (Store _ rs1 rs2 offset) = rs1 < 32 × rs2 < 32 × offset < 2 ^ 32
+Fits (WithConstant _ rd rs1 value) = rd < 32 × rs1 < 32 × value < 2 ^ 32
+Fits (WithRegister _ rd rs1 rs2) = rd < 32 × rs1 < 32 × rs2 < 32
+Fits _ = Unit
+
+abbrev IfAny : Option Instruction → Type 0
+IfAny none = Unit
+IfAny (some it) = Fits it
+
+-- It is a record so that antt can tell which instruction is meant.
+record Checked (it : Option Instruction) : Type 0 where
+  all_fit : IfAny it
+
+nothing : Checked none
+nothing = record { all_fit = tt }
+
+fit : {it : Instruction} → Fits it → Checked (some it)
+fit all = record { all_fit = all }
+
+either_way : (b : Bool) {x y : Option Instruction} → Checked x → Checked y → Checked (cond b x y)
+either_way true a _ = a
+either_way false _ b = b
+
+field-lt : (word low : ℕ) → word / 2 ^ low % 2 ^ 5 < 32
+field-lt word low = mod-lt (word / 2 ^ low) omega
+
+extended-lt : (value count : ℕ) → value < 2 ^ count → count ≤ 32 → 2 ^ count ≤ 2 ^ 32
+    → sign_extend value count < 2 ^ 32
+extended-lt value count small _ most = grind_qf
+
+upper-lt : (word : ℕ) → word / 2 ^ 12 % 2 ^ 20 * 4096 < 2 ^ 32
+upper-lt word = omega
+
+fits_of_decode_as : (opcode word : ℕ) → Checked (decode_as opcode word)
+fits_of_decode_as opcode word =
+    let funct3 = bits word 12 3 in
+    let funct7 = bits word 25 7 in
+    let rd = field-lt word 7 in
+    let rs1 = field-lt word 15 in
+    let rs2 = field-lt word 20 in
+    let immediate = extended-lt (word / 2 ^ 20 % 2 ^ 12) 12 (mod-lt _ omega) omega omega in
+    let amount : bits word 20 5 < 2 ^ 32 = omega rs2 in
+    let far : jump_offset word < 2 ^ 32 =
+      extended-lt
+        (bits word 31 1 * 1048576 + bits word 12 8 * 4096 + bits word 20 1 * 2048 + bits word 21 10 * 2)
+        21 omega omega omega in
+    let near : branch_offset word < 2 ^ 32 =
+      extended-lt
+        (bits word 31 1 * 4096 + bits word 7 1 * 2048 + bits word 25 6 * 32 + bits word 8 4 * 2) 13 omega omega omega in
+    let place : store_offset word < 2 ^ 32 =
+      extended-lt (bits word 25 7 * 32 + bits word 7 5) 12 omega omega omega in
+    either_way (eqb opcode 55) (fit {it = LoadUpper _ _} (rd, upper-lt word))
+      (either_way (eqb opcode 23) (fit {it = AddUpperToPc _ _} (rd, upper-lt word))
+        (either_way (eqb opcode 111) (fit {it = Jump _ _} (rd, far))
+          (either_way (eqb opcode 103)
+            (either_way (eqb funct3 0) (fit {it = JumpRegister _ _ _} (rd, rs1, immediate)) nothing)
+            (either_way (eqb opcode 99) (branches (condition_of funct3) (rs1, rs2, near))
+              (either_way (eqb opcode 3) (loads (load_of funct3) (rd, rs1, immediate))
+                (either_way (eqb opcode 35) (stores (store_of funct3) (rs1, rs2, place))
+                  (either_way (eqb opcode 19)
+                    (shifts (shift_of funct7 funct3) (plain_operation_of funct3) (rd, rs1, amount)
+                      (rd, rs1, immediate))
+                    (either_way (eqb opcode 51)
+                      (operations (operation_of funct7 funct3) (rd, rs1, rs2))
+                      (either_way (eqb opcode 15)
+                        (either_way (ltb funct3 2) (fit {it = Fence} tt) nothing)
+                        (either_way (eqb opcode 115)
+                          (either_way (eqb word 115) (fit {it = SystemCall} tt)
+                            (either_way (eqb word 1048691) (fit {it = Breakpoint} tt) nothing))
+                          nothing))))))))))
+  where
+    branches : (it : Option Condition) {rs1 rs2 offset : ℕ}
+        → rs1 < 32 × rs2 < 32 × offset < 2 ^ 32
+        → Checked (elim it [ some it ↦ some (Branch it rs1 rs2 offset) | none ↦ none ])
+    branches (some _) all = fit all
+    branches none _ = nothing
+
+    loads : (it : Option (Width × Bool)) {rd rs1 offset : ℕ}
+        → rd < 32 × rs1 < 32 × offset < 2 ^ 32
+        → Checked (elim it [ some it ↦ some (Load it.0 it.1 rd rs1 offset) | none ↦ none ])
+    loads (some _) all = fit all
+    loads none _ = nothing
+
+    stores : (it : Option Width) {rs1 rs2 offset : ℕ}
+        → rs1 < 32 × rs2 < 32 × offset < 2 ^ 32
+        → Checked (elim it [ some it ↦ some (Store it rs1 rs2 offset) | none ↦ none ])
+    stores (some _) all = fit all
+    stores none _ = nothing
+
+    shifts : (it plain : Option Operation) {rd rs1 amount value : ℕ}
+        → rd < 32 × rs1 < 32 × amount < 2 ^ 32
+        → rd < 32 × rs1 < 32 × value < 2 ^ 32
+        → Checked (elim it [
+          | some it ↦ some (WithConstant it rd rs1 amount)
+          | none ↦ elim plain [
+            | some plain ↦ some (WithConstant plain rd rs1 value)
+            | none ↦ none
+          ]
+        ])
+    shifts (some _) _ all _ = fit all
+    shifts none (some _) _ all = fit all
+    shifts none none _ _ = nothing
+
+    operations : (it : Option Operation) {rd rs1 rs2 : ℕ}
+        → rd < 32 × rs1 < 32 × rs2 < 32
+        → Checked (elim it [ some it ↦ some (WithRegister it rd rs1 rs2) | none ↦ none ])
+    operations (some _) all = fit all
+    operations none _ = nothing
+
+pub fits_of_decode : (word : ℕ) (it : Instruction) → decode word ≡ some it → Fits it
+fits_of_decode word it is = (subst Checked is (fits_of_decode_as (word / 2 ^ 0 % 2 ^ 7) word)).all_fit
+
+-- ---- One instruction
+
+pub record Goes (m : Machine) (it : Instruction) : Type 0 where
+  pub continues : (execute m it).1 ≡ Continue
+  pub sound : Sound (execute m it).0
+  pub same_length : length (execute m it).0.ram ≡ length m.ram
+  pub is_word : (execute m it).0.pc < 2 ^ 32
+  pub is_aligned : (execute m it).0.pc % 4 ≡ 0
+
+-- The two halves of what a store needs
+pub store_ready : (m : Machine) (width : Width) (rs1 rs2 offset start count : ℕ)
+    → ready start count m (Store width rs1 rs2 offset) ≡ true
+    → (in_ram m.ram (add (read m rs1) offset) (size width) ≡ true)
+      × (touches start count (add (read m rs1) offset) ≡ false)
+store_ready m width rs1 rs2 offset start count is_ready = (grind_qf, grind_qf)
+
+mod _ (m : Machine) (sound : Sound m) (aligned : m.pc % 4 ≡ 0) where
+  finishes : (rd value : ℕ) → rd < 32 → value < 2 ^ 32
+      → ((finish m rd value).1 ≡ Continue) × Sound (finish m rd value).0
+        × (length (finish m rd value).0.ram ≡ length m.ram)
+        × (finish m rd value).0.pc < 2 ^ 32
+        × ((finish m rd value).0.pc % 4 ≡ 0)
+  finishes rd value small fits =
+      (refl, writes_sound m _ rd value sound small fits, refl, omega, omega)
+
+  abbrev Lands : Machine × Outcome → Type 0
+  Lands it = (it.1 ≡ Continue) × Sound it.0 × (length it.0.ram ≡ length m.ram) × it.0.pc < 2 ^ 32
+      × (it.0.pc % 4 ≡ 0)
+
+  jumps : (rd target : ℕ) → rd < 32 → target < 2 ^ 32 → is_aligned target ≡ true
+      → Lands (jump m rd target)
+  jumps rd target small fits even =
+      rw even (refl, writes_sound m target rd (add m.pc 4) sound small omega, refl, fits, grind_qf)
+
+  value-lt : (at : ℕ) (width : Width) → value_at m.ram at width < 2 ^ (8 * size width)
+  value-lt at Byte = sound.are_bytes at
+  value-lt at Half = omega (sound.are_bytes at, sound.are_bytes (at + 1))
+  value-lt at Word =
+      omega (sound.are_bytes at, sound.are_bytes (at + 1), sound.are_bytes (at + 2),
+        sound.are_bytes (at + 3))
+
+  widened-lt : (at : ℕ) (width : Width) (is_signed : Bool)
+      → widened (value_at m.ram at width) width is_signed < 2 ^ 32
+  widened-lt at Byte true = extended-lt _ 8 (value-lt at Byte) omega omega
+  widened-lt at Half true = extended-lt _ 16 (value-lt at Half) omega omega
+  widened-lt at Word true = extended-lt _ 32 (value-lt at Word) omega omega
+  widened-lt at Byte false = omega (value-lt at Byte)
+  widened-lt at Half false = omega (value-lt at Half)
+  widened-lt at Word false = value-lt at Word
+
+  loads : (width : Width) (is_signed : Bool) (rd address : ℕ) → rd < 32
+      → in_ram m.ram address (size width) ≡ true
+      → Lands (load m width is_signed rd address)
+  loads width is_signed rd address small inside =
+      rw inside (finishes rd _ small (widened-lt (address - ram_start) width is_signed))
+
+  stores : (width : Width) (address value : ℕ)
+      → in_ram m.ram address (size width) ≡ true
+      → Lands (store m width address value)
+  stores width address value inside =
+      let at = address - ram_start in
+      let same = length-with_value m.ram at width value in
+      let fits : at + size width ≤ length m.ram = grind_qf in
+      rw inside (refl, record {
+          registers = sound.registers;
+          are_words = sound.are_words;
+          are_bytes = λ i.
+              rw (get_or-with_value m.ram at width value i fits)
+                (byte_or_byte _ (mod-lt (value / 2 ^ (8 * (i - at))) omega) (sound.are_bytes i));
+          addressable = rw same sound.addressable;
+        }, same, omega, omega)
+    where
+      byte_or_byte : (b : Bool) {x y : ℕ} → x < 2 ^ 8 → y < 2 ^ 8 → cond b x y < 2 ^ 8
+      byte_or_byte true a _ = a
+      byte_or_byte false _ b = b
+
+  runs : (start count : ℕ) (it : Instruction) → Fits it → ready start count m it ≡ true
+      → Lands (execute m it)
+  runs start count (LoadUpper rd value) fits _ = finishes rd value fits.0 fits.1
+  runs start count (AddUpperToPc rd value) fits _ = finishes rd _ fits.0 omega
+  runs start count (Jump rd offset) fits is_ready = jumps rd _ fits.0 omega is_ready
+  runs start count (JumpRegister rd rs1 offset) fits is_ready = jumps rd _ fits.0 omega is_ready
+  runs start count (Branch c rs1 rs2 offset) fits is_ready = either (holds c (read m rs1) (read m rs2))
+    where
+      either : (taken : Bool) → Lands (jump m 0 (add m.pc (cond taken offset 4)))
+      either true = jumps 0 _ omega omega is_ready
+      either false = jumps 0 _ omega omega grind_qf
+  runs start count (Load width is_signed rd rs1 offset) fits is_ready =
+      loads width is_signed rd _ fits.0 is_ready
+  runs start count (Store width rs1 rs2 offset) fits is_ready =
+      stores width _ _ (store_ready m width rs1 rs2 offset start count is_ready).0
+  runs start count (WithConstant operation rd rs1 value) fits is_ready =
+      finishes rd _ fits.0 (compute-lt operation _ value is_ready (read-lt m rs1 sound) fits.2)
+  runs start count (WithRegister operation rd rs1 rs2) fits is_ready =
+      finishes rd _ fits.0
+        (compute-lt operation _ _ is_ready (read-lt m rs1 sound) (read-lt m rs2 sound))
+  runs start count Fence _ _ = (refl, record {
+      registers = sound.registers;
+      are_words = sound.are_words;
+      are_bytes = sound.are_bytes;
+      addressable = sound.addressable;
+    }, refl, omega, omega)
+  runs start count SystemCall _ never = absurd grind_qf
+  runs start count Breakpoint _ never = absurd grind_qf
+
+pub goes : (m : Machine) (it : Instruction) (start count : ℕ) → Sound m → m.pc % 4 ≡ 0 → Fits it
+    → ready start count m it ≡ true → Goes m it
+goes m it start count sound aligned fits is_ready =
+    let all = runs m sound aligned start count it fits is_ready in
+    record {
+      continues = all.0;
+      sound = all.1;
+      same_length = all.2;
+      is_word = all.3;
+      is_aligned = all.4;
+    }
+
+-- ---- A block
+
+-- An instruction that doesn't end the block goes on to the next word.
+pub passes : (m : Machine) (it : Instruction) (start count : ℕ) → ready start count m it ≡ true
+    → ends it ≡ false → (execute m it).0.pc ≡ add m.pc 4
+passes m (LoadUpper _ _) start count _ _ = refl
+passes m (AddUpperToPc _ _) start count _ _ = refl
+passes m (Jump _ _) start count _ never = absurd grind_qf
+passes m (JumpRegister _ _ _) start count _ never = absurd grind_qf
+passes m (Branch _ _ _ _) start count _ never = absurd grind_qf
+passes m (Load _ _ _ _ _) start count is_ready _ = rw is_ready refl
+passes m (Store width rs1 rs2 offset) start count is_ready _ =
+    rw (store_ready m width rs1 rs2 offset start count is_ready).0 refl
+passes m (WithConstant _ _ _ _) start count _ _ = refl
+passes m (WithRegister _ _ _ _) start count _ _ = refl
+passes m Fence start count _ _ = refl
+passes m SystemCall start count never _ = absurd grind_qf
+passes m Breakpoint start count never _ = absurd grind_qf
+
+code-same : (words : List ℕ) (at : ℕ) (ram ram' : List ℕ) → length ram' ≡ length ram
+    → ((i : ℕ) → at ≤ i → i < at + 4 * length words → get_or ram' i 0 ≡ get_or ram i 0)
+    → holds_code words at ram' ≡ holds_code words at ram
+code-same [] at ram ram' _ _ = refl
+code-same (word ∷ rest) at ram ram' far same =
+    let b0 = same at omega omega in
+    let b1 = same (at + 1) omega omega in
+    let b2 = same (at + 2) omega omega in
+    let b3 = same (at + 3) omega omega in
+    let later = code-same rest (at + 4) ram ram' far (λ i low high. same i omega omega) in
+    grind_qf (b0, b1, b2, b3, later, far)
+
+-- The block's own code stays as it was, since a store near it isn't ready.
+keeps_code : (m : Machine) (it : Instruction) (start count : ℕ) → ram_start ≤ start
+    → ready start count m it ≡ true
+    → (words : List ℕ) (at : ℕ) → start ≤ at + ram_start
+    → at + ram_start + 4 * length words ≤ start + 4 * count
+    → holds_code words at (execute m it).0.ram ≡ holds_code words at m.ram
+keeps_code m (Store width rs1 rs2 offset) start count inside is_ready words at low high =
+    let address = add (read m rs1) offset in
+    let value = read m rs2 in
+    let in_it = (store_ready m width rs1 rs2 offset start count is_ready).0 in
+    let apart = (store_ready m width rs1 rs2 offset start count is_ready).1 in
+    let fits : address - ram_start + size width ≤ length m.ram = grind_qf in
+    let narrow : size width ≤ 4 = narrow_enough width in
+    rw in_it (code-same words at m.ram _ (length-with_value m.ram _ width value) λ i above below.
+        get_or-with_value m.ram (address - ram_start) width value i fits ∙ grind_qf)
+  where
+    narrow_enough : (width : Width) → size width ≤ 4
+    narrow_enough Byte = omega
+    narrow_enough Half = omega
+    narrow_enough Word = omega
+keeps_code m (LoadUpper _ _) start count _ _ words at _ _ = refl
+keeps_code m (AddUpperToPc _ _) start count _ _ words at _ _ = refl
+keeps_code m (Jump _ _) start count _ is_ready words at _ _ = rw is_ready refl
+keeps_code m (JumpRegister _ _ _) start count _ is_ready words at _ _ = rw is_ready refl
+keeps_code m (Branch c rs1 rs2 offset) start count _ _ words at _ _ =
+    either (eqb (add m.pc (cond (holds c (read m rs1) (read m rs2)) offset 4) % 4) 0)
+  where
+    either : (b : Bool) {registers : List ℕ} {pc : ℕ} {why : Outcome}
+        → holds_code words at (cond {A = Machine × Outcome} b
+            (machine pc registers m.ram, Continue) (m, why)).0.ram
+          ≡ holds_code words at m.ram
+    either true = refl
+    either false = refl
+keeps_code m (Load _ _ _ _ _) start count _ is_ready words at _ _ = rw is_ready refl
+keeps_code m (WithConstant _ _ _ _) start count _ _ words at _ _ = refl
+keeps_code m (WithRegister _ _ _ _) start count _ _ words at _ _ = refl
+keeps_code m Fence start count _ _ words at _ _ = refl
+keeps_code m SystemCall start count _ _ words at _ _ = refl
+keeps_code m Breakpoint start count _ _ words at _ _ = refl
+
+-- Where RAM holds the word, the rulebook's step executes it.
+fetches : (m : Machine) (word : ℕ) (it : Instruction) → m.pc % 4 ≡ 0 → ram_start ≤ m.pc
+    → m.pc - ram_start + 4 ≤ length m.ram → value_at m.ram (m.pc - ram_start) Word ≡ word
+    → decode word ≡ some it → step m ≡ execute m it
+fetches m word it aligned inside fits holds is =
+    let ok : eqb (m.pc % 4) 0 && in_ram m.ram m.pc 4 ≡ true = grind_qf in
+    rw (ok, holds, is) refl
+
+steps-continue : (n : ℕ) (m : Machine) → (step m).1 ≡ Continue
+    → steps (suc n) m ≡ steps n (step m).0
+steps-continue n m is = rw is refl
+
+mod _ (start count : ℕ) (place : IsPlace start count) where
+  abbrev pub Ran : (done : ℕ) → Machine → Machine × ℕ → Type 0
+  Ran done m after = (n : ℕ) × (after.1 ≡ done + n) × (steps n m ≡ some after.0)
+
+  pub follows : (words : List ℕ) (done : ℕ) (m : Machine)
+      → Sound m
+      → m.pc ≡ start + 4 * done
+      → done + length words ≡ count
+      → holds_code words (m.pc - ram_start) m.ram ≡ true
+      → Ran done m (follow start count words done m)
+  follows [] done m sound at far holds = (0, omega, refl)
+  follows (word ∷ rest) done m sound at far holds =
+      decoded (λ next. follows rest (done + 1) next) (decode word) refl
+    where
+      Rest : Type 0
+      Rest = (next : Machine) → Sound next → next.pc ≡ start + 4 * (done + 1)
+          → done + 1 + length rest ≡ count
+          → holds_code rest (next.pc - ram_start) next.ram ≡ true
+          → Ran (done + 1) next (follow start count rest (done + 1) next)
+
+      fetched : (m.pc - ram_start + 4 ≤ length m.ram)
+          × (value_at m.ram (m.pc - ram_start) Word ≡ word)
+          × (holds_code rest (m.pc - ram_start + 4) m.ram ≡ true)
+      fetched = (grind_qf, grind_qf, grind_qf)
+
+      aligned : m.pc % 4 ≡ 0
+      aligned = omega place
+
+      decoded : Rest → (d : Option Instruction) → decode word ≡ d
+          → Ran done m (elim d as (λ _. Machine × ℕ) [
+            | none ↦ (m, done)
+            | some it ↦
+                cond (ready start count m it)
+                  (cond (ends it) ((execute m it).0, done + 1)
+                    (follow start count rest (done + 1) (execute m it).0))
+                  (m, done)
+          ])
+      decoded _ none _ = (0, omega, refl)
+      decoded go_on (some it) is = tried (ready start count m it) refl
+        where
+          tried : (b : Bool) → ready start count m it ≡ b
+              → Ran done m (cond b
+                (cond (ends it) ((execute m it).0, done + 1)
+                  (follow start count rest (done + 1) (execute m it).0))
+                (m, done))
+          tried false _ = (0, omega, refl)
+          tried true is_ready = ended (ends it) refl
+            where
+              it_goes : Goes m it
+              it_goes = goes m it start count sound aligned (fits_of_decode word it is) is_ready
+
+              same_step : step m ≡ execute m it
+              same_step = fetches m word it aligned omega fetched.0 fetched.1 is
+
+              first : (n : ℕ) → steps (suc n) m ≡ steps n (execute m it).0
+              first n =
+                  steps-continue n m (rw same_step it_goes.continues)
+                  ∙ ap (λ (it : Machine × Outcome). steps n it.0) same_step
+
+              ended : (b : Bool) → ends it ≡ b
+                  → Ran done m (cond b ((execute m it).0, done + 1)
+                      (follow start count rest (done + 1) (execute m it).0))
+              ended true _ = (1, refl, first 0)
+              ended false not_yet =
+                  let next = (execute m it).0 in
+                  let moved : next.pc ≡ m.pc + 4 = passes m it start count is_ready not_yet ∙ omega in
+                  let still : holds_code rest (next.pc - ram_start) next.ram ≡ true =
+                    ap (λ at. holds_code rest at next.ram) omega
+                    ∙ keeps_code m it start count place.1 is_ready rest (m.pc - ram_start + 4) omega omega
+                    ∙ fetched.2 in
+                  let later = go_on next it_goes.sound omega omega still in
+                  (suc later.0, omega later.1, first later.0 ∙ later.2)
+
+  -- A block leaves a sound machine, with an answer that fits 64 bits.
+  pub follow_keeps : (words : List ℕ) (done : ℕ) (m : Machine)
+      → Sound m → m.pc ≡ start + 4 * done → done + length words ≡ count
+      → let after = follow start count words done m in
+        Sound after.0 × after.0.pc < 2 ^ 32 × after.1 ≤ count × (length after.0.ram ≡ length m.ram)
+  follow_keeps [] done m sound at far = (sound, omega place, omega, refl)
+  follow_keeps (word ∷ rest) done m sound at far =
+      decoded (λ next. follow_keeps rest (done + 1) next) (decode word) refl
+    where
+      Fine : Machine × ℕ → Type 0
+      Fine after =
+          Sound after.0 × after.0.pc < 2 ^ 32 × after.1 ≤ count × (length after.0.ram ≡ length m.ram)
+
+      as_it_was : Fine (m, done)
+      as_it_was = (sound, omega place, omega, refl)
+
+      Rest : Type 0
+      Rest = (next : Machine) → Sound next → next.pc ≡ start + 4 * (done + 1)
+          → done + 1 + length rest ≡ count
+          → let after = follow start count rest (done + 1) next in
+            Sound after.0 × after.0.pc < 2 ^ 32 × after.1 ≤ count
+            × (length after.0.ram ≡ length next.ram)
+
+      decoded : Rest → (d : Option Instruction) → decode word ≡ d
+          → Fine (elim d as (λ _. Machine × ℕ) [
+            | none ↦ (m, done)
+            | some it ↦
+                cond (ready start count m it)
+                  (cond (ends it) ((execute m it).0, done + 1)
+                    (follow start count rest (done + 1) (execute m it).0))
+                  (m, done)
+          ])
+      decoded _ none _ = as_it_was
+      decoded go_on (some it) is = tried (ready start count m it) refl
+        where
+          tried : (b : Bool) → ready start count m it ≡ b
+              → Fine (cond b
+                (cond (ends it) ((execute m it).0, done + 1)
+                  (follow start count rest (done + 1) (execute m it).0))
+                (m, done))
+          tried false _ = as_it_was
+          tried true is_ready = ended (ends it) refl
+            where
+              it_goes : Goes m it
+              it_goes = goes m it start count sound (omega place) (fits_of_decode word it is) is_ready
+
+              ended : (b : Bool) → ends it ≡ b
+                  → Fine (cond b ((execute m it).0, done + 1)
+                      (follow start count rest (done + 1) (execute m it).0))
+              ended true _ = (it_goes.sound, it_goes.is_word, omega, it_goes.same_length)
+              ended false not_yet =
+                  let moved : (execute m it).0.pc ≡ m.pc + 4 =
+                    passes m it start count is_ready not_yet ∙ omega place in
+                  let later = go_on (execute m it).0 it_goes.sound omega omega in
+                  (later.0, later.1, later.2, later.3 ∙ it_goes.same_length)
+
+-- A block of words that RAM holds runs that many of the rulebook's steps, and gives their state.
+pub block_is_steps : (start : ℕ) (words : List ℕ) (m : Machine)
+    → IsPlace start (length words) → Sound m → m.pc ≡ start
+    → holds_code words (start - ram_start) m.ram ≡ true
+    → let after = follow start (length words) words 0 m in steps after.1 m ≡ some after.0
+block_is_steps start words m place sound at holds =
+    let ran = follows start (length words) place words 0 m sound omega omega (rw at holds) in
+    ap (λ n. steps n m) (ran.1 ∙ zero-add _) ∙ ran.2
+
+-- What a caller learns from a block that answered: the answer's upper half is a count of the rulebook's
+-- steps, its lower half is the new `pc`, and those steps lead to exactly this state.
+pub did_is_steps : (start : ℕ) (words : List ℕ) (m : Machine)
+    → IsPlace start (length words) → Sound m → m.pc ≡ start
+    → holds_code words (start - ram_start) m.ram ≡ true
+    → (result : ℕ) (registers ram : List ℕ)
+    → Did start words m.registers m.ram result registers ram
+    → (steps (result / 2 ^ 32) m
+        ≡ some (record { pc = result % 2 ^ 32; registers = registers; ram = ram }))
+      × result / 2 ^ 32 ≤ length words
+did_is_steps start words m place sound at holds result registers ram did =
+    from_start (record { pc = start; registers = m.registers; ram = m.ram })
+      (ap (λ pc. machine pc m.registers m.ram) at) did
+  where
+    from_start : (before : Machine) → m ≡ before
+        → (let after = follow start (length words) words 0 before in
+          (result ≡ answer after.0.pc after.1) × (registers ≡ after.0.registers) × (ram ≡ after.0.ram))
+        → (steps (result / 2 ^ 32) m
+            ≡ some (record { pc = result % 2 ^ 32; registers = registers; ram = ram }))
+          × result / 2 ^ 32 ≤ length words
+    from_start before same is =
+        let after = follow start (length words) words 0 m in
+        let is_after : (result ≡ answer after.0.pc after.1) × (registers ≡ after.0.registers)
+            × (ram ≡ after.0.ram) =
+          subst (λ it. let after = follow start (length words) words 0 it in
+            (result ≡ answer after.0.pc after.1) × (registers ≡ after.0.registers) × (ram ≡ after.0.ram))
+            (sym same) is in
+        let kept = follow_keeps start (length words) place words 0 m sound omega omega in
+        let count : result / 2 ^ 32 ≡ after.1 = omega (is_after.0, kept.1) in
+        let pc : result % 2 ^ 32 ≡ after.0.pc = omega (is_after.0, kept.1) in
+        (ap (λ n. steps n m) count
+          ∙ block_is_steps start words m place sound at holds
+          ∙ ap some (sym (
+              ap (λ pc. machine pc registers ram) pc
+              ∙ ap (λ it. machine after.0.pc it ram) is_after.1
+              ∙ ap (machine after.0.pc after.0.registers) is_after.2)),
+          omega (count, kept.2))

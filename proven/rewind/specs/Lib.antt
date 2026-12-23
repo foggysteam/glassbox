@@ -1,0 +1,103 @@
+-- What it means to play a game and to go back in it.
+
+pub mod Lemmas
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌
+from Rattle.rulebook.specs.Rulebook use
+    CalledHost, Continue, Faulted, HitBreakpoint, Machine, Outcome, machine, step
+from Rattle.runner.specs.Host use AtBreakpoint, Event, Failed, Printed, RanOut, Showed, answer
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ---- Playing
+
+-- Runs a game up to its next picture, which answers it with these keys, or to its end. What it
+-- prints on the way changes nothing. `fuel` is how many instructions it may take.
+abbrev pub advance : (fuel : ℕ) → Machine → (keys : ℕ) → Machine × Event
+advance zero m _ = (m, RanOut)
+advance (suc fuel) m keys =
+    elim (step m).1 as (λ _. Machine × Event) [
+      | Continue ↦ advance fuel (step m).0 keys
+      | CalledHost ↦
+          elim (answer (step m).0 keys).1 as (λ _. Machine × Event) [
+            | none ↦ advance fuel (answer (step m).0 keys).0 keys
+            | some event ↦
+                elim event as (λ _. Machine × Event) [
+                  | Printed _ _ ↦ advance fuel (answer (step m).0 keys).0 keys
+                  | _ ↦ ((answer (step m).0 keys).0, event)
+                ]
+          ]
+      | HitBreakpoint ↦ ((step m).0, AtBreakpoint)
+      | Faulted fault ↦ ((step m).0, Failed fault)
+    ]
+
+-- How many instructions a game may take for one picture. It is no `abbrev`, so that no tactic
+-- counts down from it.
+pub fuel : ℕ
+fuel = 2000000000
+
+abbrev pub is_picture : Event → Bool
+is_picture (Showed _ _ _ _ _) = true
+is_picture _ = false
+
+-- The machine after one picture for each of these keys
+abbrev pub play : (fuel : ℕ) → Machine → List ℕ → Machine
+play _ m [] = m
+play fuel m (keys ∷ rest) = play fuel (advance fuel m keys).0 rest
+
+-- The picture that comes after `count` others, or how the game ended there
+abbrev pub picture_after : (fuel : ℕ) (start : Machine) (keys : List ℕ) (count : ℕ) → Event
+picture_after fuel start keys count =
+    (advance fuel (play fuel start (take count keys)) (get_or keys count 0)).1
+
+-- Whether a game goes on after what happened last
+abbrev pub goes_on : (last : Option Event) → Bool
+goes_on none = true
+goes_on (some event) = is_picture event
+
+-- ---- Snapshots
+
+abbrev pub page_size : ℕ
+page_size = 4096
+
+-- A snapshot has the pages of RAM that differ from the start's. `none` stands for a page that is
+-- the same.
+pub record Snapshot : Type 0 where
+  -- How many pictures came before it
+  pub count : ℕ
+  pub pc : ℕ
+  pub registers : List ℕ
+  pub pages : List (Option (List ℕ))
+
+abbrev pub snapshot :
+    (count pc : ℕ) (registers : List ℕ) (pages : List (Option (List ℕ))) → Snapshot
+snapshot count pc registers pages =
+    record { count = count; pc = pc; registers = registers; pages = pages }
+
+abbrev pub restored_ram : List (Option (List ℕ)) → (start : List ℕ) → List ℕ
+restored_ram [] start = start
+restored_ram (none ∷ rest) start =
+    take page_size start ++ restored_ram rest (drop page_size start)
+restored_ram (some page ∷ rest) start = page ++ restored_ram rest (drop page_size start)
+
+abbrev pub restored : Snapshot → (start : Machine) → Machine
+restored it start = machine it.pc it.registers (restored_ram it.pages start.ram)
+
+-- That these pages say how `now` differs from `start`
+abbrev pub Describes : List (Option (List ℕ)) → (start now : List ℕ) → Type 0
+Describes [] start now = start ≡ now
+Describes (none ∷ rest) start now =
+    (take page_size start ≡ take page_size now)
+      × Describes rest (drop page_size start) (drop page_size now)
+Describes (some page ∷ rest) start now =
+    (page ≡ take page_size now) × Describes rest (drop page_size start) (drop page_size now)
+
+-- ---- The recording
+
+-- That a snapshot gives back the machine as it was after that many pictures
+abbrev pub Right : (fuel : ℕ) (start : Machine) (keys : List ℕ) → Snapshot → Type 0
+Right fuel start keys it =
+    (it.count ≤ length keys) × (restored it start ≡ play fuel start (take it.count keys))

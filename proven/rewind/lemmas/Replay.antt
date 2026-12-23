@@ -1,0 +1,261 @@
+-- Going back in a game gives exactly what was there the first time.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.rewind.specs use
+    Describes, Right, Snapshot, advance, page_size, play, restored, restored_ram
+from Rattle.rulebook.specs.Lemmas.Keeps use Keeps, step_keeps
+from Rattle.rulebook.specs.Rulebook use
+    CalledHost, Continue, Faulted, HitBreakpoint, Machine, Outcome, machine, step
+from Rattle.translator.specs use steps
+from Rattle.runner.specs.Host use
+    AtBreakpoint, Disagreed, Event, Exited, Failed, Printed, RanOut, Showed, answer, bad_address,
+    bad_argument, bad_file, reply, unknown_request
+from native.List use
+    drop, get_or, get_or-set-ne, length, length-append, length-set, length-take_of_le, set, take, take-add,
+    take-append-drop, take-append_of_le, take-suc, take-take
+from native.Nat use suc-add, zero-add
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- Replay
+
+-- To play some keys and then others is to play them all.
+pub play-append : (fuel : ℕ) (m : Machine) (first rest : List ℕ)
+    → play fuel m (first ++ rest) ≡ play fuel (play fuel m first) rest
+play-append fuel m [] rest = refl
+play-append fuel m (keys ∷ first) rest = play-append fuel (advance fuel m keys).0 first rest
+
+-- From the state after `from` pictures, the keys that follow give the state after `from + more`.
+pub replay_exact : (fuel : ℕ) (start : Machine) (keys : List ℕ) (from more : ℕ)
+    → play fuel (play fuel start (take from keys)) (take more (drop from keys))
+      ≡ play fuel start (take (from + more) keys)
+replay_exact fuel start keys from more =
+    sym (play-append fuel start (take from keys) (take more (drop from keys)))
+      ∙ ap (play fuel start) (sym (take-add from more keys))
+
+-- One picture more is one more `advance`, so going back one key short and playing that key gives the
+-- picture itself again.
+pub play-next : (fuel : ℕ) (start : Machine) (keys : List ℕ) (count : ℕ) → count < length keys
+    → play fuel start (take (count + 1) keys)
+      ≡ (advance fuel (play fuel start (take count keys)) (get_or keys count 0)).0
+play-next fuel start keys count short =
+    ap (play fuel start) (one_more keys count short)
+      ∙ play-append fuel start (take count keys) (get_or keys count 0 ∷ [])
+  where
+    one_more : (keys : List ℕ) (count : ℕ) → count < length keys
+        → take (count + 1) keys ≡ take count keys ++ (get_or keys count 0 ∷ [])
+    one_more keys count short = grind (take-suc, short)
+
+-- ---- Snapshots
+
+pub ram_restored : (pages : List (Option (List ℕ))) (start now : List ℕ)
+    → Describes pages start now → restored_ram pages start ≡ now
+ram_restored [] start now same = same
+ram_restored (none ∷ rest) start now (same, others) =
+    ap (λ page. page ++ restored_ram rest (drop page_size start)) same
+      ∙ ap (λ ram. take page_size now ++ ram)
+          (ram_restored rest (drop page_size start) (drop page_size now) others)
+      ∙ take-append-drop page_size now
+ram_restored (some page ∷ rest) start now (same, others) =
+    ap (λ it. it ++ restored_ram rest (drop page_size start)) same
+      ∙ ap (λ ram. take page_size now ++ ram)
+          (ram_restored rest (drop page_size start) (drop page_size now) others)
+      ∙ take-append-drop page_size now
+
+-- A snapshot is right when it is taken.
+pub taken_right : (fuel : ℕ) (start now : Machine) (keys : List ℕ) (it : Snapshot)
+    → it.count ≤ length keys → now ≡ play fuel start (take it.count keys)
+    → it.pc ≡ now.pc → it.registers ≡ now.registers → Describes it.pages start.ram now.ram
+    → Right fuel start keys it
+taken_right fuel start now keys it within played pc registers pages =
+    (within,
+      ap (λ value. machine value it.registers (restored_ram it.pages start.ram)) pc
+        ∙ ap (λ value. machine now.pc value (restored_ram it.pages start.ram)) registers
+        ∙ ap (machine now.pc now.registers) (ram_restored it.pages start.ram now.ram pages)
+        ∙ played)
+
+-- It stays right when the game goes on.
+pub right_after_more : (fuel : ℕ) (start : Machine) (keys more : List ℕ) (it : Snapshot)
+    → Right fuel start keys it → Right fuel start (keys ++ more) it
+right_after_more fuel start keys more it (within, same) =
+    (omega (length-append keys more, within),
+      same ∙ ap (play fuel start) (sym (take-append_of_le it.count keys more within)))
+
+-- It stays right when the future after it is forgotten.
+pub right_after_less : (fuel : ℕ) (start : Machine) (keys : List ℕ) (left : ℕ) (it : Snapshot)
+    → left ≤ length keys → it.count ≤ left → Right fuel start keys it
+    → Right fuel start (take left keys) it
+right_after_less fuel start keys left it short within (_, same) =
+    (omega (length-take_of_le left keys short, within),
+      same ∙ ap (play fuel start)
+        (sym (take-take it.count left keys ∙ ap (λ count. take count keys) (min_is within))))
+  where
+    min_is : {a b : ℕ} → a ≤ b → min a b ≡ a
+    min_is le = omega (le)
+
+-- **Rewind is exact.** From any right snapshot, playing the keys that came after it gives the very
+-- machine that was there after `it.count + more` pictures: its registers and all of its RAM.
+pub rewind_exact : (fuel : ℕ) (start : Machine) (keys : List ℕ) (it : Snapshot) (more : ℕ)
+    → Right fuel start keys it
+    → play fuel (restored it start) (take more (drop it.count keys))
+      ≡ play fuel start (take (it.count + more) keys)
+rewind_exact fuel start keys it more (_, same) =
+    ap (λ m. play fuel m (take more (drop it.count keys))) same
+      ∙ replay_exact fuel start keys it.count more
+
+-- The next key then gives the same picture as it did the first time, and the same machine.
+pub same_picture : (fuel : ℕ) (start : Machine) (keys : List ℕ) (it : Snapshot) (more next : ℕ)
+    → Right fuel start keys it
+    → advance fuel (play fuel (restored it start) (take more (drop it.count keys))) next
+      ≡ advance fuel (play fuel start (take (it.count + more) keys)) next
+same_picture fuel start keys it more next right =
+    ap (λ m. advance fuel m next) (rewind_exact fuel start keys it more right)
+
+-- ---- What playing keeps, so that snapshots can be compared with the start page by page
+
+chain : {a b c : Machine} → Keeps a b → Keeps b c → Keeps a c
+chain first second = record {
+  registers = second.registers ∙ first.registers;
+  ram = second.ram ∙ first.ram;
+  zero_register = second.zero_register ∙ first.zero_register;
+}
+
+itself : (m : Machine) → Keeps m m
+itself m = record { registers = refl; ram = refl; zero_register = refl }
+
+reply_keeps : (m : Machine) (value : ℕ) → Keeps m (reply m value)
+reply_keeps m value = record {
+  registers = length-set m.registers 10 value;
+  ram = refl;
+  zero_register = get_or-set-ne m.registers 10 0 value 0 omega;
+}
+
+pub answer_keeps : (m : Machine) (keys : ℕ) → Keeps m (answer m keys).0
+answer_keeps m keys = record {
+  registers = grind_qf (replied bad_argument, replied bad_address, replied bad_file,
+      replied unknown_request, replied keys, replied (get_or m.registers 12 0));
+  ram = grind_qf;
+  zero_register = grind_qf (first bad_argument, first bad_address, first bad_file,
+      first unknown_request, first keys, first (get_or m.registers 12 0));
+}
+  where
+    replied : (value : ℕ) → length (set m.registers 10 value) ≡ length m.registers
+    replied value = length-set m.registers 10 value
+
+    first : (value : ℕ) → get_or (set m.registers 10 value) 0 0 ≡ get_or m.registers 0 0
+    first value = (reply_keeps m value).zero_register
+
+pub advance_keeps : (fuel : ℕ) (m : Machine) (keys : ℕ) → Keeps m (advance fuel m keys).0
+advance_keeps zero m _ = itself m
+advance_keeps (suc fuel) m keys =
+    by_outcome (λ next. advance_keeps fuel next keys) (step m).1
+  where
+    stepped : Machine
+    stepped = (step m).0
+
+    answered : Machine
+    answered = (answer stepped keys).0
+
+    after_step : Keeps m stepped
+    after_step = step_keeps m
+
+    after_answer : Keeps m answered
+    after_answer = chain after_step (answer_keeps stepped keys)
+
+    Later : Type 0
+    Later = (next : Machine) → Keeps next (advance fuel next keys).0
+
+    by_event : Later → (it : Event) → Keeps m
+        (elim it as (λ _. Machine × Event) [
+          | Printed _ _ ↦ advance fuel answered keys
+          | _ ↦ (answered, it)
+        ]).0
+    by_event later (Printed _ _) = chain after_answer (later answered)
+    by_event _ (Showed _ _ _ _ _) = after_answer
+    by_event _ (Exited _) = after_answer
+    by_event _ AtBreakpoint = after_answer
+    by_event _ (Failed _) = after_answer
+    by_event _ RanOut = after_answer
+    by_event _ (Disagreed _) = after_answer
+
+    by_answer : Later → (it : Option Event) → Keeps m
+        (elim it as (λ _. Machine × Event) [
+          | none ↦ advance fuel answered keys
+          | some event ↦
+              elim event as (λ _. Machine × Event) [
+                | Printed _ _ ↦ advance fuel answered keys
+                | _ ↦ (answered, event)
+              ]
+        ]).0
+    by_answer later none = chain after_answer (later answered)
+    by_answer later (some event) = by_event later event
+
+    by_outcome : Later → (it : Outcome) → Keeps m
+        (elim it as (λ _. Machine × Event) [
+          | Continue ↦ advance fuel stepped keys
+          | CalledHost ↦
+              elim (answer stepped keys).1 as (λ _. Machine × Event) [
+                | none ↦ advance fuel answered keys
+                | some event ↦
+                    elim event as (λ _. Machine × Event) [
+                      | Printed _ _ ↦ advance fuel answered keys
+                      | _ ↦ (answered, event)
+                    ]
+              ]
+          | HitBreakpoint ↦ (stepped, AtBreakpoint)
+          | Faulted fault ↦ (stepped, Failed fault)
+        ]).0
+    by_outcome later Continue = chain after_step (later stepped)
+    by_outcome later CalledHost = by_answer later (answer stepped keys).1
+    by_outcome _ HitBreakpoint = after_step
+    by_outcome _ (Faulted _) = after_step
+
+pub play_keeps : (fuel : ℕ) (m : Machine) (keys : List ℕ) → Keeps m (play fuel m keys)
+play_keeps _ m [] = itself m
+play_keeps fuel m (key ∷ rest) =
+    chain (advance_keeps fuel m key) (play_keeps fuel (advance fuel m key).0 rest)
+
+-- ---- Machine code
+
+abbrev machine_in : (otherwise : Machine) → Option Machine → Machine
+machine_in otherwise none = otherwise
+machine_in _ (some it) = it
+
+-- A block of machine code that did `ran` of the rulebook's steps leaves `advance` with the rest of
+-- its work. So the game, and every rewind of it, is the same with blocks as without.
+pub leap_is_exact : (ran fuel : ℕ) (m after : Machine) (keys : ℕ)
+    → steps ran m ≡ some after → advance (ran + fuel) m keys ≡ advance fuel after keys
+leap_is_exact zero fuel m after keys is =
+    ap (λ n. advance n m keys) (zero-add fuel) ∙ ap (λ it. advance fuel it keys) (ap (machine_in m) is)
+leap_is_exact (suc ran) fuel m after keys is =
+    ap (λ n. advance n m keys) (suc-add ran fuel)
+    ∙ goes_on (step m).1 is (leap_is_exact ran fuel (step m).0 after keys)
+  where
+    goes_on : (outcome : Outcome)
+        → elim outcome as (λ _. Option Machine) [
+          | Continue ↦ steps ran (step m).0
+          | CalledHost ↦ none
+          | HitBreakpoint ↦ none
+          | Faulted _ ↦ none
+        ] ≡ some after
+        → (steps ran (step m).0 ≡ some after
+          → advance (ran + fuel) (step m).0 keys ≡ advance fuel after keys)
+        → elim outcome as (λ _. Machine × Event) [
+          | Continue ↦ advance (ran + fuel) (step m).0 keys
+          | CalledHost ↦
+              elim (answer (step m).0 keys).1 as (λ _. Machine × Event) [
+                | none ↦ advance (ran + fuel) (answer (step m).0 keys).0 keys
+                | some event ↦
+                    elim event as (λ _. Machine × Event) [
+                      | Printed _ _ ↦ advance (ran + fuel) (answer (step m).0 keys).0 keys
+                      | _ ↦ ((answer (step m).0 keys).0, event)
+                    ]
+              ]
+          | HitBreakpoint ↦ ((step m).0, AtBreakpoint)
+          | Faulted fault ↦ ((step m).0, Failed fault)
+        ] ≡ advance fuel after keys
+    goes_on Continue is later = later is
+    goes_on CalledHost never _ = absurd grind_qf
+    goes_on HitBreakpoint never _ = absurd grind_qf
+    goes_on (Faulted _) never _ = absurd grind_qf

@@ -1,0 +1,9 @@
+-- The default tactic tries every goal. What it leaves open gets an answer here, once the
+-- compiler has printed the goals.
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Blocks
+pub from Blocks use *
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic

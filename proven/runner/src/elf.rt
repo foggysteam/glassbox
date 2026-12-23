@@ -1,0 +1,124 @@
+//! Puts a 32-bit RISC-V ELF executable into a machine's RAM. The file is not trusted: a bad one
+//! gives an error, and can't cause a panic.
+//!
+//! A program can also get a file of data, such as a game's levels. It lies at the end of RAM before
+//! the first instruction runs, so it is part of the starting state, and a program that reads it
+//! needs no request to the host.
+
+use rulebook::{RAM_LIMIT, RAM_START, State};
+
+const RISC_V: u16 = 243;
+const EXECUTABLE: u16 = 2;
+const LOADABLE: u32 = 1;
+
+/// The registers that a program starts with: where its data begins, and its length in bytes.
+/// Without data the length is 0, and the address is where RAM ends.
+const DATA_ADDRESS: usize = 10;
+const DATA_LENGTH: usize = 11;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    /// More RAM was asked for than the address space has room for.
+    TooMuchRam,
+    /// Not a 32-bit little-endian ELF file.
+    NotElf,
+    NotRiscV,
+    /// Not a statically linked executable.
+    NotExecutable,
+    /// The file ends too early.
+    CutShort,
+    /// A segment is not entirely inside the RAM before the data, or has more bytes in the file
+    /// than in memory.
+    DoesNotFit { address: u32 },
+    /// The data is longer than RAM.
+    TooMuchData,
+}
+
+pub fn load(file: &[u8], data: &[u8], ram_size: usize) -> Result<State, Error> {
+    if ram_size > RAM_LIMIT {
+        return Err(Error::TooMuchRam);
+    }
+    if data.len() > ram_size {
+        return Err(Error::TooMuchData);
+    }
+    // At the end of RAM, moved down to a multiple of 16
+    let data_start = (ram_size - data.len()) / 16 * 16;
+    // The magic number, then the class (32-bit) and the byte order (little-endian).
+    if !file.starts_with(b"\x7fELF\x01\x01") {
+        return Err(Error::NotElf);
+    }
+    if half(file, 18)? != RISC_V {
+        return Err(Error::NotRiscV);
+    }
+    if half(file, 16)? != EXECUTABLE {
+        return Err(Error::NotExecutable);
+    }
+
+    let mut state = State::new(ram_size);
+    state.pc = word(file, 24)?;
+    let mut at = word(file, 28)? as usize;
+    let entry_size = usize::from(half(file, 42)?);
+    let entries = half(file, 44)?;
+    for _ in 0..entries {
+        let Some(entry) = file.get(at..) else { return Err(Error::CutShort) };
+        load_segment(&mut state, file, entry, data_start)?;
+        at = at.saturating_add(entry_size);
+    }
+    copy(&mut state, data_start, data);
+    // With the most RAM that there can be, its end wraps to address 0.
+    state.registers[DATA_ADDRESS] = RAM_START.wrapping_add(data_start as u32);
+    state.registers[DATA_LENGTH] = data.len() as u32;
+    Ok(state)
+}
+
+/// Copies one segment to RAM, given the program header that describes it. It has to end by `end`.
+fn load_segment(state: &mut State, file: &[u8], header: &[u8], end: usize) -> Result<(), Error> {
+    if word(header, 0)? != LOADABLE {
+        return Ok(());
+    }
+    let offset = word(header, 4)? as usize;
+    let address = word(header, 12)?;
+    let file_size = word(header, 16)? as usize;
+    let memory_size = word(header, 20)? as usize;
+    if memory_size == 0 {
+        return Ok(());
+    }
+
+    let Some(bytes) = file.get(offset..offset + file_size) else { return Err(Error::CutShort) };
+    if address < RAM_START || file_size > memory_size {
+        return Err(Error::DoesNotFit { address });
+    }
+    let start = (address - RAM_START) as usize;
+    if start + memory_size > end {
+        return Err(Error::DoesNotFit { address });
+    }
+    // RAM starts zeroed, so the part of a segment that the file leaves out needs no writes.
+    copy(state, start, bytes);
+    Ok(())
+}
+
+/// Copies bytes to RAM, up to its end.
+fn copy(state: &mut State, start: usize, bytes: &[u8]) {
+    if start > state.ram.len() {
+        return;
+    }
+    let mut index = 0;
+    while index < bytes.len() && index < state.ram.len() - start {
+        state.ram[start + index] = bytes[index];
+        index += 1;
+    }
+}
+
+fn half(bytes: &[u8], at: usize) -> Result<u16, Error> {
+    match bytes.get(at..) {
+        Some([a, b, ..]) => Ok(u16::from_le_bytes([*a, *b])),
+        _ => Err(Error::CutShort),
+    }
+}
+
+fn word(bytes: &[u8], at: usize) -> Result<u32, Error> {
+    match bytes.get(at..) {
+        Some([a, b, c, d, ..]) => Ok(u32::from_le_bytes([*a, *b, *c, *d])),
+        _ => Err(Error::CutShort),
+    }
+}

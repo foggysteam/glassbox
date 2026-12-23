@@ -1,0 +1,9 @@
+"""The part of Glassbox that is written and proved in Rattle."""
+
+module(name = "glassbox")
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "../../rattle/rattle",
+)

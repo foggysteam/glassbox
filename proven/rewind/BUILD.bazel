@@ -1,0 +1,14 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "rewind",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//blocks",
+        "//machine",
+        "//rulebook",
+        "//runner",
+        "//translator",
+        "@rattle//library/std",
+    ],
+)

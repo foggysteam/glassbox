@@ -1,0 +1,68 @@
+-- The emulator finds each constant in a word with shifts and masks, and the manual with fields and
+-- place values. For every word, the two agree.
+
+from Prim.Native.Nat use bit_and, bit_or, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.machine.specs.Lemmas.Masks use
+    joined, masked, shifted, shifted-11, shifted-19, shifted-20
+from Rattle.rulebook.specs.Rulebook use
+    bits, branch_offset, immediate, jump_offset, store_offset, upper
+from std.Path use ◌≡◌
+
+-- word & 0xffff_f000
+pub upper_is : (word : ℕ) → word < 2 ^ 32 → bit_and word 4294963200 ≡ upper word
+upper_is word small = masked word 12 20
+
+-- (word.cast_signed() >> 20).cast_unsigned()
+pub immediate_is : (word : ℕ) → word < 2 ^ 32 → shifted word 20 ≡ immediate word
+immediate_is word small = grind_qf (shifted-20 word small)
+
+-- (word.cast_signed() >> 20).cast_unsigned() & !31 | word >> 7 & 31
+pub store_offset_is : (word : ℕ) → word < 2 ^ 32
+    → bit_or (bit_and (shifted word 20) 4294967264) (bit_and (word / 2 ^ 7) 31) ≡ store_offset word
+store_offset_is word small =
+    let high = masked (shifted word 20) 5 27 in
+    let low = masked (word / 2 ^ 7) 0 5 in
+    let parts = joined 5 (bits (shifted word 20) 5 27) (bits (word / 2 ^ 7) 0 5) omega in
+    grind_qf (high, low, parts, shifted-20 word small)
+
+-- let sign = (word.cast_signed() >> 19).cast_unsigned() & 0xffff_f000;
+-- sign | word << 4 & 0x800 | word >> 20 & 0x7e0 | word >> 7 & 0x1e
+pub branch_offset_is : (word : ℕ) → word < 2 ^ 32
+    → bit_or
+        (bit_or
+          (bit_or (bit_and (shifted word 19) 4294963200) (bit_and (word * 2 ^ 4 % 2 ^ 32) 2048))
+          (bit_and (word / 2 ^ 20) 2016))
+        (bit_and (word / 2 ^ 7) 30)
+      ≡ branch_offset word
+branch_offset_is word small =
+    let sign = bits (shifted word 19) 12 20 in
+    let a = bits (word * 2 ^ 4 % 2 ^ 32) 11 1 in
+    let b = bits (word / 2 ^ 20) 5 6 in
+    let c = bits (word / 2 ^ 7) 1 4 in
+    let one = joined 12 sign (a * 2 ^ 11) omega in
+    let two = joined 11 (sign * 2 + a) (b * 2 ^ 5) omega in
+    let three = joined 5 (sign * 2 ^ 7 + a * 2 ^ 6 + b) (c * 2) omega in
+    grind_qf (masked (shifted word 19) 12 20, masked (word * 2 ^ 4 % 2 ^ 32) 11 1,
+        masked (word / 2 ^ 20) 5 6, masked (word / 2 ^ 7) 1 4, one, two, three,
+        shifted-19 word small)
+
+-- let sign = (word.cast_signed() >> 11).cast_unsigned() & 0xfff0_0000;
+-- sign | word & 0xf_f000 | word >> 9 & 0x800 | word >> 20 & 0x7fe
+pub jump_offset_is : (word : ℕ) → word < 2 ^ 32
+    → bit_or
+        (bit_or
+          (bit_or (bit_and (shifted word 11) 4293918720) (bit_and word 1044480))
+          (bit_and (word / 2 ^ 9) 2048))
+        (bit_and (word / 2 ^ 20) 2046)
+      ≡ jump_offset word
+jump_offset_is word small =
+    let sign = bits (shifted word 11) 20 12 in
+    let a = bits word 12 8 in
+    let b = bits (word / 2 ^ 9) 11 1 in
+    let c = bits (word / 2 ^ 20) 1 10 in
+    let one = joined 20 sign (a * 2 ^ 12) omega in
+    let two = joined 12 (sign * 2 ^ 8 + a) (b * 2 ^ 11) omega in
+    let three = joined 11 (sign * 2 ^ 9 + a * 2 + b) (c * 2) omega in
+    grind_qf (masked (shifted word 11) 20 12, masked word 12 8,
+        masked (word / 2 ^ 9) 11 1, masked (word / 2 ^ 20) 1 10, one, two, three,
+        shifted-11 word small)

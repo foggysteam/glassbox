@@ -1,0 +1,103 @@
+-- What the loops in `src/` keep true.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
+from Rattle.rewind.specs use Describes, Snapshot, fuel, page_size, restored_ram
+from native.List use drop, get_elem?, length, take
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- `advance`
+
+pub fuel_is : fuel ≡ 2000000000
+unfolding fuel
+fuel_is = refl
+
+-- ---- Snapshots
+
+-- What is left to do for the pages from here on
+abbrev pub Left : (pages : List (Option (List ℕ))) (start now old new : List ℕ) → Type 0
+Left pages start now old new =
+    (rest : List (Option (List ℕ))) → Describes rest old new → Describes (pages ++ rest) start now
+
+pub adds_page : (pages : List (Option (List ℕ))) (start now old new : List ℕ)
+    (page : Option (List ℕ))
+    → Left pages start now old new
+    → elim page as (λ _. Type 0) [
+        | none ↦ take page_size old ≡ take page_size new
+        | some it ↦ it ≡ take page_size new
+      ]
+    → Left (pages ++ (page ∷ [])) start now (drop page_size old) (drop page_size new)
+adds_page pages start now old new none left same rest others =
+    subst (λ all. Describes all start now) (sym (append_assoc pages (none ∷ []) rest))
+      (left (none ∷ rest) (same, others))
+adds_page pages start now old new (some it) left same rest others =
+    subst (λ all. Describes all start now) (sym (append_assoc pages (some it ∷ []) rest))
+      (left (some it ∷ rest) (same, others))
+
+pub all_pages : (pages : List (Option (List ℕ))) (start now : List ℕ)
+    → Describes (pages ++ []) start now → Describes pages start now
+all_pages pages start now = subst (λ all. Describes all start now) (no_more pages)
+  where
+    no_more : (xs : List (Option (List ℕ))) → xs ++ [] ≡ xs
+    no_more [] = refl
+    no_more (x ∷ xs) = ap (λ rest. x ∷ rest) (no_more xs)
+
+-- A page may be cut short by the end of RAM.
+take_short : (xs : List ℕ) (size : ℕ) → length xs ≤ size → take size xs ≡ take (length xs) xs
+take_short [] zero _ = refl
+take_short [] (suc size) _ = refl
+take_short (x ∷ xs) zero never = absurd omega
+take_short (x ∷ xs) (suc size) short = ap (λ rest. x ∷ rest) (take_short xs size omega)
+
+drop_short : (xs : List ℕ) (size : ℕ) → length xs ≤ size → drop size xs ≡ drop (length xs) xs
+drop_short [] zero _ = refl
+drop_short [] (suc size) _ = refl
+drop_short (x ∷ xs) zero never = absurd omega
+drop_short (x ∷ xs) (suc size) short = drop_short xs size omega
+
+-- So to take that much is to take a page.
+pub one_page : (xs : List ℕ) (size : ℕ)
+    → (size ≡ length xs × length xs < page_size) ⊎ (size ≡ page_size)
+    → (take size xs ≡ take page_size xs) × (drop size xs ≡ drop page_size xs)
+one_page xs size (inl (is, short)) =
+    (ap (λ n. take n xs) is ∙ sym (take_short xs page_size omega),
+      ap (λ n. drop n xs) is ∙ sym (drop_short xs page_size omega))
+one_page xs size (inr is) = (ap (λ n. take n xs) is, ap (λ n. drop n xs) is)
+
+-- One page more of RAM
+abbrev pub page_of : Option (List ℕ) → (old : List ℕ) → List ℕ
+page_of none old = take page_size old
+page_of (some page) old = page
+
+restores : (page : Option (List ℕ)) (rest : List (Option (List ℕ))) (old : List ℕ)
+    → restored_ram (page ∷ rest) old ≡ page_of page old ++ restored_ram rest (drop page_size old)
+restores none rest old = refl
+restores (some page) rest old = refl
+
+next_page : (pages : List (Option (List ℕ))) (i : ℕ) (page : Option (List ℕ))
+    → get_elem? pages i ≡ some page → drop i pages ≡ page ∷ drop (suc i) pages
+next_page [] i page never = absurd grind_qf
+next_page (it ∷ pages) zero page is = grind_qf (is)
+next_page (it ∷ pages) (suc i) page is = next_page pages i page is
+
+pub restores_page : (pages : List (Option (List ℕ))) (ram old all : List ℕ) (i : ℕ)
+    (page : Option (List ℕ))
+    → get_elem? pages i ≡ some page → ram ++ restored_ram (drop i pages) old ≡ all
+    → (ram ++ page_of page old) ++ restored_ram (drop (suc i) pages) (drop page_size old) ≡ all
+restores_page pages ram old all i page is so_far =
+    append_assoc ram (page_of page old) (restored_ram (drop (suc i) pages) (drop page_size old))
+      ∙ ap (λ rest. ram ++ rest) (sym (restores page (drop (suc i) pages) old))
+      ∙ ap (λ rest. ram ++ restored_ram rest old) (sym (next_page pages i page is))
+      ∙ so_far
+
+-- ---- `go_to`
+
+-- What the search for a snapshot has found so far: none, which means the start, or one that comes
+-- before the picture.
+abbrev pub FromHere : (snapshots : List Snapshot) (count from : ℕ) (best : Option ℕ) → Type 0
+FromHere snapshots count from none = from ≡ 0
+FromHere snapshots count from (some i) =
+    (from < count) × ((it : Snapshot) → get_elem? snapshots i ≡ some it → it.count ≡ from)
+      × i < length snapshots

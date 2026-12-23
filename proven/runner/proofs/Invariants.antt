@@ -1,0 +1,23 @@
+-- What each loop keeps true.
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌^◌, ◌≤◌
+from Rattle.runner.crate.given use elf-copy-given, elf-load-given
+from native.List use get_or, length
+from std.Path use ◌≡◌
+
+-- Loading a segment keeps a `State` a `State`.
+abbrev pub elf-load {𝓁} : elf-load-given {𝓁, _}
+elf-load = record {
+  loop-file = λ now.
+      (get_or now.fields_of-state.registers 0 0 ≡ 0) × length now.fields_of-state.ram ≤ 2 ^ 31;
+}
+
+abbrev pub elf-copy {𝓁} : elf-copy-given {𝓁, _}
+elf-copy = record {
+  loop-index = λ now.
+      (now.fields_of-state.registers ≡ now.fields_of-state-initial.registers)
+      × (length now.fields_of-state.ram ≡ length now.fields_of-state-initial.ram);
+}

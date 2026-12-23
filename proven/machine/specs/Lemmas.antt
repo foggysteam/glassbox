@@ -1,0 +1,8 @@
+-- The files of `lemmas/`
+
+pub mod Masks
+pub mod Immediates
+pub mod Memory
+pub mod Products
+pub mod Arithmetic
+pub mod Instructions

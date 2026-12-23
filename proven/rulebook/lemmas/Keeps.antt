@@ -1,0 +1,127 @@
+-- Facts about the rulebook itself, for every machine. No generated goal is cited here.
+
+from Prim.Native.Nat use ℕ, ◌-◌
+from Rattle.rulebook.specs.Rulebook use
+    AddUpperToPc, BadFetch, BadJump, BadLoad, BadStore, BadWord, Branch, Breakpoint, Byte,
+    CalledHost, Continue, Fence, Half, HitBreakpoint, Instruction, Jump, JumpRegister, Load,
+    LoadUpper, Machine, Outcome, Store, SystemCall, Width, WithConstant, WithRegister, Word, add, decode, execute, fault, finish, jump,
+    load, machine, ram_start, run_word, skip, step, store, value_at, widened, with_value, written
+from native.Bool use eqb, eqb-eq-false_iff
+from native.List use get_or, get_or-set-ne, length, length-set, set
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+-- What every step keeps: how long the two lists are, and what register 0 holds.
+pub record Keeps (before after : Machine) : Type 0 where
+  pub registers : length after.registers ≡ length before.registers
+  pub ram : length after.ram ≡ length before.ram
+  pub zero_register : get_or after.registers 0 0 ≡ get_or before.registers 0 0
+
+same : (m : Machine) → Keeps m m
+same m = record { registers = refl; ram = refl; zero_register = refl }
+
+length-written : (xs : List ℕ) (r value : ℕ) → length (written xs r value) ≡ length xs
+length-written xs r value = by_case (eqb r 0)
+  where
+    by_case : (b : Bool) → length (cond b xs (set xs r value)) ≡ length xs
+    by_case true = refl
+    by_case false = length-set xs r value
+
+zero-written : (xs : List ℕ) (r value : ℕ) → get_or (written xs r value) 0 0 ≡ get_or xs 0 0
+zero-written xs r value = by_case (eqb r 0) refl
+  where
+    by_case : (b : Bool) → eqb r 0 ≡ b
+        → get_or (cond b xs (set xs r value)) 0 0 ≡ get_or xs 0 0
+    by_case true _ = refl
+    by_case false is = get_or-set-ne xs r 0 value 0 ((eqb-eq-false_iff r 0).0 is)
+
+length-with_value : (xs : List ℕ) (at : ℕ) (width : Width) (value : ℕ)
+    → length (with_value xs at width value) ≡ length xs
+length-with_value xs at Byte value = length-set _ _ _
+length-with_value xs at Half value = length-set _ _ _ ∙ length-set _ _ _
+length-with_value xs at Word value =
+    length-set _ _ _ ∙ length-set _ _ _ ∙ length-set _ _ _ ∙ length-set _ _ _
+
+moves_and_writes : (m : Machine) (pc rd value : ℕ)
+    → Keeps m (machine pc (written m.registers rd value) m.ram)
+moves_and_writes m pc rd value = record {
+  registers = length-written m.registers rd value;
+  ram = refl;
+  zero_register = zero-written m.registers rd value;
+}
+
+jump_keeps : (m : Machine) (rd target : ℕ) → Keeps m (jump m rd target).0
+jump_keeps m rd target = by_case _
+  where
+    by_case : (b : Bool) → Keeps m
+        (cond {A = Machine × Outcome} b
+            (machine target (written m.registers rd (add m.pc 4)) m.ram, Continue)
+            (fault m (BadJump target))).0
+    by_case true = moves_and_writes m target rd _
+    by_case false = same m
+
+load_keeps : (m : Machine) (width : Width) (is_signed : Bool) (rd address : ℕ)
+    → Keeps m (load m width is_signed rd address).0
+load_keeps m width is_signed rd address = by_case _
+  where
+    by_case : (b : Bool) → Keeps m
+        (cond {A = Machine × Outcome} b
+            (finish m rd (widened (value_at m.ram (address - ram_start) width) width is_signed))
+            (fault m (BadLoad address))).0
+    by_case true = moves_and_writes m _ rd _
+    by_case false = same m
+
+store_keeps : (m : Machine) (width : Width) (address value : ℕ)
+    → Keeps m (store m width address value).0
+store_keeps m width address value = by_case _
+  where
+    by_case : (b : Bool) → Keeps m
+        (cond {A = Machine × Outcome} b
+            (machine (add m.pc 4) m.registers
+                (with_value m.ram (address - ram_start) width value), Continue)
+            (fault m (BadStore address))).0
+    by_case true = record {
+      registers = refl;
+      ram = length-with_value m.ram _ width value;
+      zero_register = refl;
+    }
+    by_case false = same m
+
+skip_keeps : (m : Machine) (outcome : Outcome) → Keeps m (skip m outcome).0
+skip_keeps m _ = record { registers = refl; ram = refl; zero_register = refl }
+
+execute_keeps : (m : Machine) (it : Instruction) → Keeps m (execute m it).0
+execute_keeps m (LoadUpper rd _) = moves_and_writes m _ rd _
+execute_keeps m (AddUpperToPc rd _) = moves_and_writes m _ rd _
+execute_keeps m (Jump rd _) = jump_keeps m rd _
+execute_keeps m (JumpRegister rd _ _) = jump_keeps m rd _
+execute_keeps m (Branch _ _ _ _) = jump_keeps m 0 _
+execute_keeps m (Load width is_signed rd _ _) = load_keeps m width is_signed rd _
+execute_keeps m (Store width _ _ _) = store_keeps m width _ _
+execute_keeps m (WithConstant _ rd _ _) = moves_and_writes m _ rd _
+execute_keeps m (WithRegister _ rd _ _) = moves_and_writes m _ rd _
+execute_keeps m Fence = skip_keeps m Continue
+execute_keeps m SystemCall = skip_keeps m CalledHost
+execute_keeps m Breakpoint = skip_keeps m HitBreakpoint
+
+pub run_word_keeps : (m : Machine) (word : ℕ) → Keeps m (run_word m word).0
+run_word_keeps m word = by_case (decode word)
+  where
+    by_case : (it : Option Instruction) → Keeps m
+        (elim it as (λ _. Machine × Outcome) [
+          | some found ↦ execute m found
+          | none ↦ fault m (BadWord word)
+        ]).0
+    by_case (some it) = execute_keeps m it
+    by_case none = same m
+
+pub step_keeps : (m : Machine) → Keeps m (step m).0
+step_keeps m = by_case _
+  where
+    by_case : (b : Bool) → Keeps m
+        (cond {A = Machine × Outcome} b (run_word m (value_at m.ram (m.pc - ram_start) Word))
+            (fault m (BadFetch m.pc))).0
+    by_case true = run_word_keeps m (value_at m.ram (m.pc - ram_start) Word)
+    by_case false = same m

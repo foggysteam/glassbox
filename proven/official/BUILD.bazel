@@ -1,0 +1,11 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# Only a test, so its own code is left unproved.
+rattle_binary(
+    name = "official",
+    proved = False,
+    deps = [
+        "//runner",
+        "@rattle//library/std",
+    ],
+)

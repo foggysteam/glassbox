@@ -1,0 +1,225 @@
+//! The world outside the machine. A program asks for things with `ecall`, using Linux's
+//! convention: the request in `a7`, its arguments from `a0`, and the answer in `a0`.
+//!
+//! A game has one request more, `SHOW`. It hands over a picture and gets the keys that are down.
+//! No request tells the time, so what a game does depends only on its starting state and the list
+//! of keys that it got, one for each picture.
+
+use std::marker::Model;
+
+use rulebook::{Fault, Outcome, RAM_START, State};
+
+const A0: usize = 10;
+const A1: usize = 11;
+const A2: usize = 12;
+const A3: usize = 13;
+const A7: usize = 17;
+
+const WRITE: u32 = 64;
+const EXIT: u32 = 93;
+/// Linux has no request with this number. Its arguments are the picture's address, width, height,
+/// and how many pictures the game shows in a second.
+const SHOW: u32 = 1000;
+
+/// The most pixels that a picture can have in a row or a column.
+const LONGEST_SIDE: u32 = 1024;
+
+const BAD_FILE: i32 = -9;
+const BAD_ADDRESS: i32 = -14;
+const BAD_ARGUMENT: i32 = -22;
+const UNKNOWN_REQUEST: i32 = -38;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Engine {
+    /// The emulator.
+    Machine,
+    /// The rulebook itself, which is slow.
+    Rulebook,
+    /// Both, compared after every instruction.
+    Lockstep,
+    /// The emulator, with proven machine code where the crate `blocks` has some.
+    Blocks,
+}
+
+/// Why a run stopped.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Event {
+    /// The program wrote the `count` bytes at `start` in RAM. Run it again to go on.
+    Print { start: usize, count: usize },
+    /// The program shows the picture in the `count` bytes at `start` in RAM. Each pixel is 4
+    /// bytes: red, green, blue and opacity. The next picture is due after 1/`rate` seconds. Run
+    /// the program again to go on.
+    Frame { start: usize, count: usize, width: u32, height: u32, rate: u32 },
+    Exit { code: u32 },
+    Breakpoint,
+    Fault(Fault),
+    OutOfTime,
+    /// The two machines disagree on the instruction at `pc`, which is a bug in one of them.
+    Disagreement { pc: u32 },
+}
+
+impl Model for Event {
+    ghost Value = { specs.Event };
+    ghost Print = { λ start count. specs.Printed start count };
+    ghost Frame = { λ start count width height rate. specs.Showed start count width height rate };
+    ghost Exit = { λ code. specs.Exited code };
+    ghost Breakpoint = { specs.AtBreakpoint };
+    ghost Fault = { λ fault. specs.Failed fault };
+    ghost OutOfTime = { specs.RanOut };
+    ghost Disagreement = { λ pc. specs.Disagreed pc };
+}
+
+#[derive(Drop)]
+pub struct Computer {
+    pub state: State,
+    /// The rulebook's own state, if it runs in lockstep.
+    twin: Option<State>,
+    engine: Engine,
+    /// How many instructions have run.
+    pub clock: u64,
+    /// The keys that are down, one to a bit, for the next `SHOW` to answer.
+    pub keys: u32,
+    /// How often each word of RAM was run as an instruction, if anyone wants to know
+    pub profile: Option<Vec<u64>>,
+}
+
+impl Computer {
+    pub fn new(state: State, engine: Engine) -> Computer {
+        let twin = if engine == Engine::Lockstep { Some(state.clone()) } else { None };
+        Computer { state, twin, engine, clock: 0, keys: 0, profile: None }
+    }
+
+    /// Runs until something happens that the caller should know, or the clock gets to `limit`.
+    pub fn run(&mut self, limit: u64) -> Event {
+        while self.clock < limit {
+            if self.engine == Engine::Blocks && limit - self.clock >= blocks::LONGEST {
+                let ran = blocks::leap(&mut self.state);
+                if ran > 0 {
+                    self.clock += ran;
+                    continue;
+                }
+            }
+            let pc = self.state.pc;
+            if let Some(counts) = &mut self.profile {
+                if let Some(count) = counts.get_mut((pc.wrapping_sub(RAM_START) / 4) as usize) {
+                    *count = count.saturating_add(1);
+                }
+            }
+            let outcome = match self.engine {
+                Engine::Rulebook => rulebook::step(&mut self.state),
+                Engine::Machine | Engine::Lockstep | Engine::Blocks => machine::step(&mut self.state),
+            };
+            if let Some(twin) = &mut self.twin {
+                let expected = rulebook::step(twin);
+                // RAM is too long to compare each time. A store that differs shows up when it
+                // is loaded, or in `ram_agrees` at the end.
+                if outcome != expected
+                    || self.state.pc != twin.pc
+                    || self.state.registers != twin.registers
+                {
+                    return Event::Disagreement { pc };
+                }
+            }
+            if let Outcome::Fault(fault) = outcome {
+                return Event::Fault(fault);
+            }
+            self.clock += 1;
+            if outcome == Outcome::Breakpoint {
+                return Event::Breakpoint;
+            }
+            if outcome == Outcome::SystemCall {
+                let event = answer(&mut self.state, self.keys);
+                if let Some(twin) = &mut self.twin {
+                    let _ = answer(twin, self.keys);
+                }
+                if let Some(event) = event {
+                    return event;
+                }
+            }
+        }
+        Event::OutOfTime
+    }
+
+    /// Some of the machine's RAM, if it has that much.
+    pub fn bytes(&self, start: usize, count: usize) -> Option<&[u8]> {
+        part(&self.state.ram, start, count)
+    }
+
+    /// Whether both machines have the same RAM. Without lockstep, there is only one.
+    pub fn ram_agrees(&self) -> bool {
+        match &self.twin {
+            Some(twin) => self.state.ram == twin.ram,
+            None => true,
+        }
+    }
+}
+
+/// The `count` bytes at `start`, if there are that many.
+#[total]
+pub fn part(ram: &[u8], start: usize, count: usize) -> Option<&[u8]> {
+    ram.get(start..)?.get(..count)
+}
+
+/// Answers the request that a program just made. It gives an event if the caller has to do
+/// something.
+#[total]
+pub fn answer(state: &mut State, keys: u32) -> Option<Event>
+    ensures { (state.new, result) ≡ specs.answer state.old keys }
+{
+    let first = state.registers[A0];
+    let request = state.registers[A7];
+    if request == EXIT {
+        return Some(Event::Exit { code: first });
+    }
+    if request == SHOW {
+        return show(state, keys);
+    }
+    if request == WRITE {
+        return write(state);
+    }
+    state.registers[A0] = UNKNOWN_REQUEST.cast_unsigned();
+    None
+}
+
+#[total]
+fn show(state: &mut State, keys: u32) -> Option<Event>
+    ensures { (state.new, result) ≡ specs.show state.old keys }
+{
+    // An address below RAM wraps to an offset that no RAM is long enough for.
+    let start = state.registers[A0].wrapping_sub(RAM_START) as usize;
+    let width = state.registers[A1];
+    let height = state.registers[A2];
+    let rate = state.registers[A3];
+    let too_small = width == 0 || height == 0 || rate == 0;
+    if too_small || width > LONGEST_SIDE || height > LONGEST_SIDE {
+        state.registers[A0] = BAD_ARGUMENT.cast_unsigned();
+        return None;
+    }
+    let count = (width * height * 4) as usize;
+    if start + count > state.ram.len() {
+        state.registers[A0] = BAD_ADDRESS.cast_unsigned();
+        return None;
+    }
+    state.registers[A0] = keys;
+    Some(Event::Frame { start, count, width, height, rate })
+}
+
+#[total]
+fn write(state: &mut State) -> Option<Event>
+    ensures { (state.new, result) ≡ specs.write state.old }
+{
+    let file = state.registers[A0];
+    let start = state.registers[A1].wrapping_sub(RAM_START) as usize;
+    let length = state.registers[A2];
+    if file != 1 && file != 2 {
+        state.registers[A0] = BAD_FILE.cast_unsigned();
+        return None;
+    }
+    let count = length as usize;
+    if start + count > state.ram.len() {
+        state.registers[A0] = BAD_ADDRESS.cast_unsigned();
+        return None;
+    }
+    state.registers[A0] = length;
+    Some(Event::Print { start, count })
+}

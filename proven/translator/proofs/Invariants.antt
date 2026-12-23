@@ -1,0 +1,37 @@
+-- What each loop keeps true.
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌*◌, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.rulebook.specs.Rulebook use machine
+from Rattle.translator.crate.given use follow-given, holds_code-given
+use Rattle.translator.specs as specs
+from native.List use drop, get_or, length
+from std.Path use ◌≡◌
+
+-- What is left of the block does the rest of its work.
+abbrev pub follow {𝓁} : follow-given {𝓁, _}
+follow = record {
+  loop-done = λ now.
+      let words = now.args.words.now in
+      let start = now.args.start in
+      (specs.follow start (length words) words 0
+          (machine start now.args.registers.old now.args.ram.old)
+        ≡ specs.follow start (length words) (drop now.done words) now.done
+          (machine now.pc now.registers.old now.ram.old))
+      × (get_or now.registers.old 0 0 ≡ 0) × (length now.ram.old ≡ length now.args.ram.old)
+      × (now.registers.new ≡ now.args.registers.new) × (now.ram.new ≡ now.args.ram.new)
+      × now.done ≤ length words;
+  loop-done-measure = λ now. length now.words - now.done;
+}
+
+abbrev pub holds_code {𝓁} : holds_code-given {𝓁, _}
+holds_code = record {
+  loop-index = λ now.
+      let words = now.args.words.now in
+      (specs.holds_code words now.args.at now.args.ram.now
+        ≡ specs.holds_code (drop now.index words) (now.args.at + 4 * now.index) now.args.ram.now)
+      × now.index ≤ length words;
+  loop-index-measure = λ now. length now.words - now.index;
+}

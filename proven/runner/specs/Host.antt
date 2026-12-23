@@ -1,0 +1,68 @@
+-- What the host does when a program asks for something with `ecall`.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌
+from Rattle.rulebook.specs.Rulebook use Fault, Machine, add, machine, ram_start
+from native.Bool use eqb, ltb
+from native.List use get_or, length, set
+from std.Bool use cond, not, ◌&&◌, ◌||◌
+from std.Option use Option, none, some
+
+-- Why a run stopped
+pub data Event : Type 0 where
+  Printed : (start count : ℕ) → Event
+  Showed : (start count width height rate : ℕ) → Event
+  Exited : (code : ℕ) → Event
+  AtBreakpoint : Event
+  Failed : Fault → Event
+  RanOut : Event
+  Disagreed : (pc : ℕ) → Event
+
+-- Register `a0` gets the answer.
+abbrev pub reply : Machine → (value : ℕ) → Machine
+reply m value = machine m.pc (set m.registers 10 value) m.ram
+
+-- Linux's error numbers, as registers hold them
+abbrev pub bad_file : ℕ
+bad_file = 4294967287
+
+abbrev pub bad_address : ℕ
+bad_address = 4294967282
+
+abbrev pub bad_argument : ℕ
+bad_argument = 4294967274
+
+abbrev pub unknown_request : ℕ
+unknown_request = 4294967258
+
+-- Where an address is in RAM. One below RAM wraps to more than any RAM has.
+abbrev pub in_ram_at : (address : ℕ) → ℕ
+in_ram_at address = add address ram_start
+
+abbrev pub show : Machine → (keys : ℕ) → Machine × Option Event
+show m keys =
+    let start = in_ram_at (get_or m.registers 10 0) in
+    let width = get_or m.registers 11 0 in
+    let height = get_or m.registers 12 0 in
+    let rate = get_or m.registers 13 0 in
+    let count = width * height * 4 in
+    cond
+      ((eqb width 0 || eqb height 0 || eqb rate 0) || (ltb 1024 width || ltb 1024 height))
+      (reply m bad_argument, none)
+      (cond (ltb (length m.ram) (start + count)) (reply m bad_address, none)
+        (reply m keys, some (Showed start count width height rate)))
+
+abbrev pub write : Machine → Machine × Option Event
+write m =
+    let file = get_or m.registers 10 0 in
+    let start = in_ram_at (get_or m.registers 11 0) in
+    let count = get_or m.registers 12 0 in
+    cond (not (eqb file 1) && not (eqb file 2)) (reply m bad_file, none)
+      (cond (ltb (length m.ram) (start + count)) (reply m bad_address, none)
+        (reply m count, some (Printed start count)))
+
+abbrev pub answer : Machine → (keys : ℕ) → Machine × Option Event
+answer m keys =
+    let request = get_or m.registers 17 0 in
+    cond (eqb request 93) (m, some (Exited (get_or m.registers 10 0)))
+      (cond (eqb request 1000) (show m keys)
+        (cond (eqb request 64) (write m) (reply m unknown_request, none)))

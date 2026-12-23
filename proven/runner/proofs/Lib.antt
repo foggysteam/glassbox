@@ -1,0 +1,40 @@
+-- What the default tactic leaves open. It proves the rest.
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+from Rattle.core.specs.Lemmas.Auto use with_elements
+use Rattle.runner.crate.needs as needs
+
+pub host-answer-returns-then-request-eq93 {𝓁} : needs.host-answer-returns-then-request-eq93-goal {𝓁}
+host-answer-returns-then-request-eq93 known = grind (with_elements)
+
+pub host-answer-returns-then-request-eq1000 {𝓁} : needs.host-answer-returns-then-request-eq1000-goal {𝓁}
+host-answer-returns-then-request-eq1000 known = grind (with_elements)
+
+pub host-answer-returns-then-request-eq64 {𝓁} : needs.host-answer-returns-then-request-eq64-goal {𝓁}
+host-answer-returns-then-request-eq64 known = grind (with_elements)
+
+pub host-answer-returns {𝓁} : needs.host-answer-returns-goal {𝓁}
+host-answer-returns known = grind (with_elements)
+
+pub host-show-returns-then-height-gt1024 {𝓁} : needs.host-show-returns-then-height-gt1024-goal {𝓁}
+host-show-returns-then-height-gt1024 known = grind (with_elements)
+
+pub host-show-returns-then-start-len {𝓁} : needs.host-show-returns-then-start-len-goal {𝓁}
+host-show-returns-then-start-len known = grind (with_elements)
+
+pub host-show-returns {𝓁} : needs.host-show-returns-goal {𝓁}
+host-show-returns known = grind (with_elements)
+
+pub host-write-returns-then-file-ne2 {𝓁} : needs.host-write-returns-then-file-ne2-goal {𝓁}
+host-write-returns-then-file-ne2 known = grind (with_elements)
+
+pub host-write-returns-then-start-len {𝓁} : needs.host-write-returns-then-start-len-goal {𝓁}
+host-write-returns-then-start-len known = grind (with_elements)
+
+pub host-write-returns {𝓁} : needs.host-write-returns-goal {𝓁}
+host-write-returns known = grind (with_elements)
+

@@ -1,0 +1,73 @@
+//! `official FOLDER` runs the official RISC-V tests, which `guest/build.sh` puts in
+//! `build/guest/official`, on each machine and on both at once.
+
+#![targets("x86_64-linux")]
+
+use runner::elf;
+use runner::host::{Computer, Engine, Event};
+
+const RAM_SIZE: usize = 0x10_0000;
+const LIMIT: u64 = 1_000_000;
+
+const RV32UI: [&str; 43] = [
+    "simple", "add", "addi", "and", "andi", "auipc", "beq", "bge", "bgeu", "blt", "bltu", "bne",
+    "fence", "fence_i", "jal", "jalr", "lb", "lbu", "lh", "lhu", "lw", "ld_st", "lui", "ma_data",
+    "or", "ori", "sb", "sh", "sw", "st_ld", "sll", "slli", "slt", "slti", "sltiu", "sltu", "sra",
+    "srai", "srl", "srli", "sub", "xor", "xori",
+];
+const RV32UM: [&str; 8] = ["div", "divu", "mul", "mulh", "mulhsu", "mulhu", "rem", "remu"];
+
+#[unconfined]
+fn main() -> u8 {
+    let mut arguments = std::env::args();
+    let _path = arguments.next();
+    let Some(folder) = arguments.next() else {
+        eprintln!("usage: official FOLDER");
+        return 2;
+    };
+
+    let mut failures: u32 = 0;
+    for name in RV32UI {
+        failures += check(&format!("{folder}/rv32ui/{name}"));
+    }
+    for name in RV32UM {
+        failures += check(&format!("{folder}/rv32um/{name}"));
+    }
+    println!("{failures} of 153 runs failed");
+    if failures == 0 { 0 } else { 1 }
+}
+
+/// Runs one test on each engine, and gives how many of those runs failed.
+#[unconfined]
+fn check(path: &str) -> u32 {
+    let Ok(file) = std::fs::read(path) else {
+        println!("{path}: it can't be read. Run guest/build.sh first.");
+        return 3;
+    };
+    let mut failures: u32 = 0;
+    for (engine, name) in [
+        (Engine::Rulebook, "the rulebook"),
+        (Engine::Machine, "the emulator"),
+        (Engine::Lockstep, "both"),
+    ] {
+        let Ok(state) = elf::load(&file, &[], RAM_SIZE) else {
+            println!("{path}: it can't be loaded");
+            return 3;
+        };
+        let mut computer = Computer::new(state, engine);
+        let passed = match computer.run(LIMIT) {
+            Event::Exit { code: 0 } => computer.ram_agrees(),
+            // A failing test exits with the number of the case that failed.
+            Event::Exit { code } => {
+                println!("{path}: case {code} failed on {name}");
+                false
+            }
+            _ => false,
+        };
+        if !passed {
+            println!("{path}: failed on {name}, near {:#x}", computer.state.pc);
+            failures += 1;
+        }
+    }
+    failures
+}

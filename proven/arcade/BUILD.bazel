@@ -1,0 +1,12 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "arcade",
+    o3 = True,
+    deps = [
+        "//rewind",
+        "//rulebook",
+        "//runner",
+        "@rattle//library/std",
+    ],
+)

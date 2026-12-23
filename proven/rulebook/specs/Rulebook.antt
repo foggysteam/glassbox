@@ -1,0 +1,379 @@
+-- The rulebook, in the language of proofs: what every RV32IM instruction means.
+-- Each function has a twin of the same name in `src/`, whose contract says that the two agree.
+-- Registers and bytes are plain numbers.
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from RattleIntegers.Integer use difference, floor_div, ltb_ℤ, modulo, pos, ℤ, ◌%ℤ◌, ◌*ℤ◌, ◌/ℤ◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, length, set
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List
+from std.Option use Option, none, some
+
+-- ---- The machine
+
+pub record Machine : Type 0 where
+  pub pc : ℕ
+  pub registers : List ℕ
+  pub ram : List ℕ
+
+abbrev pub machine : (pc : ℕ) (registers ram : List ℕ) → Machine
+machine pc registers ram = record { pc = pc; registers = registers; ram = ram }
+
+pub data Fault : Type 0 where
+  -- `pc` is outside RAM or not a multiple of 4.
+  BadFetch : (address : ℕ) → Fault
+  -- This word is not an RV32IM instruction.
+  BadWord : (word : ℕ) → Fault
+  -- A jump or a taken branch to an address that is not a multiple of 4.
+  BadJump : (target : ℕ) → Fault
+  -- A load or a store that is not entirely inside RAM.
+  BadLoad : (address : ℕ) → Fault
+  BadStore : (address : ℕ) → Fault
+
+pub data Outcome : Type 0 where
+  Continue : Outcome
+  -- `ecall` or `ebreak` ran, and `pc` is already past it.
+  CalledHost : Outcome
+  HitBreakpoint : Outcome
+  -- The machine is as it was before.
+  Faulted : Fault → Outcome
+
+abbrev pub ram_start : ℕ
+ram_start = 2 ^ 31
+
+-- ---- Instructions
+
+pub data Condition : Type 0 where
+  Equal : Condition
+  NotEqual : Condition
+  Less : Condition
+  GreaterOrEqual : Condition
+  LessUnsigned : Condition
+  GreaterOrEqualUnsigned : Condition
+
+pub data Width : Type 0 where
+  Byte : Width
+  Half : Width
+  Word : Width
+
+pub data Operation : Type 0 where
+  Add : Operation
+  Subtract : Operation
+  ShiftLeft : Operation
+  SetIfLess : Operation
+  SetIfLessUnsigned : Operation
+  Xor : Operation
+  ShiftRight : Operation
+  ShiftRightSigned : Operation
+  Or : Operation
+  And : Operation
+  Multiply : Operation
+  MultiplyHigh : Operation
+  MultiplyHighSignedUnsigned : Operation
+  MultiplyHighUnsigned : Operation
+  Divide : Operation
+  DivideUnsigned : Operation
+  Remainder : Operation
+  RemainderUnsigned : Operation
+
+pub data Instruction : Type 0 where
+  -- `lui` and `auipc`
+  LoadUpper : (rd value : ℕ) → Instruction
+  AddUpperToPc : (rd value : ℕ) → Instruction
+  -- `jal` and `jalr`
+  Jump : (rd offset : ℕ) → Instruction
+  JumpRegister : (rd rs1 offset : ℕ) → Instruction
+  Branch : (condition : Condition) (rs1 rs2 offset : ℕ) → Instruction
+  Load : (width : Width) (signed : Bool) (rd rs1 offset : ℕ) → Instruction
+  Store : (width : Width) (rs1 rs2 offset : ℕ) → Instruction
+  WithConstant : (operation : Operation) (rd rs1 value : ℕ) → Instruction
+  WithRegister : (operation : Operation) (rd rs1 rs2 : ℕ) → Instruction
+  Fence : Instruction
+  -- `ecall` and `ebreak`
+  SystemCall : Instruction
+  Breakpoint : Instruction
+
+-- ---- Decoding
+
+-- The number in `count` bits of the word, from bit `low` up.
+abbrev pub bits : (word low count : ℕ) → ℕ
+bits word low count = word / 2 ^ low % 2 ^ count
+
+-- Reads the lowest `count` bits as two's complement, and widens the number to 32 bits.
+abbrev pub sign_extend : (value count : ℕ) → ℕ
+sign_extend value count = cond (ltb value (2 ^ (count - 1))) value (value + (2 ^ 32 - 2 ^ count))
+
+-- The manual's formats: each field, times the place value of its lowest bit.
+abbrev pub upper : ℕ → ℕ
+upper word = bits word 12 20 * 4096
+
+abbrev pub immediate : ℕ → ℕ
+immediate word = sign_extend (bits word 20 12) 12
+
+abbrev pub store_offset : ℕ → ℕ
+store_offset word = sign_extend (bits word 25 7 * 32 + bits word 7 5) 12
+
+abbrev pub branch_offset : ℕ → ℕ
+branch_offset word =
+    sign_extend
+      (bits word 31 1 * 4096 + bits word 7 1 * 2048 + bits word 25 6 * 32 + bits word 8 4 * 2) 13
+
+abbrev pub jump_offset : ℕ → ℕ
+jump_offset word =
+    sign_extend
+      (bits word 31 1 * 1048576 + bits word 12 8 * 4096 + bits word 20 1 * 2048 + bits word 21 10 * 2)
+      21
+
+abbrev pub condition_of : (funct3 : ℕ) → Option Condition
+condition_of funct3 =
+    cond (eqb funct3 0) (some Equal)
+      (cond (eqb funct3 1) (some NotEqual)
+        (cond (eqb funct3 4) (some Less)
+          (cond (eqb funct3 5) (some GreaterOrEqual)
+            (cond (eqb funct3 6) (some LessUnsigned)
+              (cond (eqb funct3 7) (some GreaterOrEqualUnsigned) none)))))
+
+-- How much to load, and whether to extend its sign.
+abbrev pub load_of : (funct3 : ℕ) → Option (Width × Bool)
+load_of funct3 =
+    cond (eqb funct3 0) (some (Byte, true))
+      (cond (eqb funct3 1) (some (Half, true))
+        (cond (eqb funct3 2) (some (Word, true))
+          (cond (eqb funct3 4) (some (Byte, false))
+            (cond (eqb funct3 5) (some (Half, false)) none))))
+
+abbrev pub store_of : (funct3 : ℕ) → Option Width
+store_of funct3 =
+    cond (eqb funct3 0) (some Byte)
+      (cond (eqb funct3 1) (some Half) (cond (eqb funct3 2) (some Word) none))
+
+-- The operations that have a form with a constant, apart from the shifts.
+abbrev pub plain_operation_of : (funct3 : ℕ) → Option Operation
+plain_operation_of funct3 =
+    cond (eqb funct3 0) (some Add)
+      (cond (eqb funct3 2) (some SetIfLess)
+        (cond (eqb funct3 3) (some SetIfLessUnsigned)
+          (cond (eqb funct3 4) (some Xor)
+            (cond (eqb funct3 6) (some Or) (cond (eqb funct3 7) (some And) none)))))
+
+abbrev pub shift_of : (funct7 funct3 : ℕ) → Option Operation
+shift_of funct7 funct3 =
+    cond (eqb funct7 0 && eqb funct3 1) (some ShiftLeft)
+      (cond (eqb funct7 0 && eqb funct3 5) (some ShiftRight)
+        (cond (eqb funct7 32 && eqb funct3 5) (some ShiftRightSigned) none))
+
+abbrev pub long_operation_of : (funct3 : ℕ) → Operation
+long_operation_of funct3 =
+    cond (eqb funct3 0) Multiply
+      (cond (eqb funct3 1) MultiplyHigh
+        (cond (eqb funct3 2) MultiplyHighSignedUnsigned
+          (cond (eqb funct3 3) MultiplyHighUnsigned
+            (cond (eqb funct3 4) Divide
+              (cond (eqb funct3 5) DivideUnsigned
+                (cond (eqb funct3 6) Remainder RemainderUnsigned))))))
+
+abbrev pub or_else : Option Operation → Option Operation → Option Operation
+or_else (some it) _ = some it
+or_else none other = other
+
+abbrev pub operation_of : (funct7 funct3 : ℕ) → Option Operation
+operation_of funct7 funct3 =
+    cond (eqb funct7 1) (some (long_operation_of funct3))
+      (cond (eqb funct7 32 && eqb funct3 0) (some Subtract)
+        (or_else (shift_of funct7 funct3) (cond (eqb funct7 0) (plain_operation_of funct3) none)))
+
+abbrev pub system_of : (word : ℕ) → Option Instruction
+system_of word =
+    cond (eqb word 115) (some SystemCall) (cond (eqb word 1048691) (some Breakpoint) none)
+
+-- What a word with this opcode means. The numbers are the opcodes, in decimal.
+abbrev pub decode_as : (opcode word : ℕ) → Option Instruction
+decode_as opcode word =
+    let rd = bits word 7 5 in
+    let funct3 = bits word 12 3 in
+    let rs1 = bits word 15 5 in
+    let rs2 = bits word 20 5 in
+    let funct7 = bits word 25 7 in
+    cond (eqb opcode 55) (some (LoadUpper rd (upper word)))
+      (cond (eqb opcode 23) (some (AddUpperToPc rd (upper word)))
+        (cond (eqb opcode 111) (some (Jump rd (jump_offset word)))
+          (cond (eqb opcode 103)
+            (cond (eqb funct3 0) (some (JumpRegister rd rs1 (immediate word))) none)
+            (cond (eqb opcode 99)
+              (elim (condition_of funct3) [
+                | some it ↦ some (Branch it rs1 rs2 (branch_offset word))
+                | none ↦ none
+              ])
+              (cond (eqb opcode 3)
+                (elim (load_of funct3) [
+                  | some it ↦ some (Load it.0 it.1 rd rs1 (immediate word))
+                  | none ↦ none
+                ])
+                (cond (eqb opcode 35)
+                  (elim (store_of funct3) [
+                    | some it ↦ some (Store it rs1 rs2 (store_offset word))
+                    | none ↦ none
+                  ])
+                  (cond (eqb opcode 19)
+                    (elim (shift_of funct7 funct3) [
+                      | some it ↦ some (WithConstant it rd rs1 rs2)
+                      | none ↦ elim (plain_operation_of funct3) [
+                        | some plain ↦ some (WithConstant plain rd rs1 (immediate word))
+                        | none ↦ none
+                      ]
+                    ])
+                    (cond (eqb opcode 51)
+                      (elim (operation_of funct7 funct3) [
+                        | some it ↦ some (WithRegister it rd rs1 rs2)
+                        | none ↦ none
+                      ])
+                      (cond (eqb opcode 15) (cond (ltb funct3 2) (some Fence) none)
+                        (cond (eqb opcode 115) (system_of word) none))))))))))
+
+-- `none` if the word is not an RV32IM instruction.
+abbrev pub decode : (word : ℕ) → Option Instruction
+decode word = decode_as (bits word 0 7) word
+
+-- ---- Arithmetic
+
+-- Addition of 32-bit numbers, which wraps around.
+abbrev pub add : ℕ → ℕ → ℕ
+add a b = (a + b) % 2 ^ 32
+
+-- A register's value, read as two's complement.
+abbrev pub signed : ℕ → ℤ
+signed value = cond (ltb value (2 ^ 31)) (pos value) (difference value (2 ^ 32))
+
+-- The register value that stands for this number, modulo 2^32.
+abbrev pub wrap : ℤ → ℕ
+wrap number = modulo number (2 ^ 32)
+
+abbrev pub holds : Condition → (a b : ℕ) → Bool
+holds Equal a b = eqb a b
+holds NotEqual a b = not (eqb a b)
+holds Less a b = ltb_ℤ (signed a) (signed b)
+holds GreaterOrEqual a b = not (ltb_ℤ (signed a) (signed b))
+holds LessUnsigned a b = ltb a b
+holds GreaterOrEqualUnsigned a b = leb b a
+
+-- A shift uses only the lowest 5 bits of its amount. `floor_div` rounds down and `/ℤ` toward 0.
+-- Division never faults: the manual gives an answer for a divisor of 0. The one signed overflow,
+-- -2^31 / -1, needs no case of its own, since 2^31 wraps to the right answer.
+abbrev pub compute : Operation → (a b : ℕ) → ℕ
+compute Add a b = add a b
+compute Subtract a b = (a + 2 ^ 32 - b) % 2 ^ 32
+compute ShiftLeft a b = a * 2 ^ (b % 32) % 2 ^ 32
+compute SetIfLess a b = cond (ltb_ℤ (signed a) (signed b)) 1 0
+compute SetIfLessUnsigned a b = cond (ltb a b) 1 0
+compute Xor a b = bit_xor a b
+compute ShiftRight a b = a / 2 ^ (b % 32)
+compute ShiftRightSigned a b = wrap (floor_div (signed a) (2 ^ (b % 32)))
+compute Or a b = bit_or a b
+compute And a b = bit_and a b
+compute Multiply a b = a * b % 2 ^ 32
+compute MultiplyHigh a b = wrap (floor_div (signed a *ℤ signed b) (2 ^ 32))
+compute MultiplyHighSignedUnsigned a b = wrap (floor_div (signed a *ℤ pos b) (2 ^ 32))
+compute MultiplyHighUnsigned a b = a * b / 2 ^ 32
+compute Divide a b = cond (eqb b 0) (2 ^ 32 - 1) (wrap (signed a /ℤ signed b))
+compute DivideUnsigned a b = cond (eqb b 0) (2 ^ 32 - 1) (a / b)
+compute Remainder a b = cond (eqb b 0) a (wrap (signed a %ℤ signed b))
+compute RemainderUnsigned a b = cond (eqb b 0) a (a % b)
+
+-- ---- Registers
+
+abbrev pub read : Machine → (register : ℕ) → ℕ
+read m register = cond (eqb register 0) 0 (get_or m.registers register 0)
+
+-- A write to register 0 is ignored.
+abbrev pub written : (registers : List ℕ) (register value : ℕ) → List ℕ
+written registers register value = cond (eqb register 0) registers (set registers register value)
+
+-- ---- Memory. The lowest byte comes first, and any address will do.
+
+abbrev pub size : Width → ℕ
+size Byte = 1
+size Half = 2
+size Word = 4
+
+-- Whether `length` bytes from this address on are all in RAM. Addresses don't wrap around.
+abbrev pub in_ram : (ram : List ℕ) (address count : ℕ) → Bool
+in_ram ram address count = leb ram_start address && leb (address - ram_start + count) (length ram)
+
+abbrev pub value_at : (ram : List ℕ) (at : ℕ) → Width → ℕ
+value_at ram at Byte = get_or ram at 0
+value_at ram at Half = get_or ram at 0 + 2 ^ 8 * get_or ram (at + 1) 0
+value_at ram at Word =
+    get_or ram at 0 + 2 ^ 8 * get_or ram (at + 1) 0 + 2 ^ 16 * get_or ram (at + 2) 0
+    + 2 ^ 24 * get_or ram (at + 3) 0
+
+abbrev pub with_value : (ram : List ℕ) (at : ℕ) → Width → (value : ℕ) → List ℕ
+with_value ram at Byte value = set ram at (value % 2 ^ 8)
+with_value ram at Half value = set (set ram at (value % 2 ^ 8)) (at + 1) (value / 2 ^ 8 % 2 ^ 8)
+with_value ram at Word value =
+    set (set (set (set ram at (value % 2 ^ 8)) (at + 1) (value / 2 ^ 8 % 2 ^ 8)) (at + 2)
+        (value / 2 ^ 16 % 2 ^ 8)) (at + 3) (value / 2 ^ 24 % 2 ^ 8)
+
+abbrev pub widened : (value : ℕ) → Width → (is_signed : Bool) → ℕ
+widened value width is_signed = cond is_signed (sign_extend value (8 * size width)) value
+
+-- ---- Running one instruction
+
+abbrev pub fault : Machine → Fault → Machine × Outcome
+fault m it = (m, Faulted it)
+
+-- Writes a result and moves on to the next instruction.
+abbrev pub finish : Machine → (rd value : ℕ) → Machine × Outcome
+finish m rd value = (machine (add m.pc 4) (written m.registers rd value) m.ram, Continue)
+
+abbrev pub skip : Machine → Outcome → Machine × Outcome
+skip m outcome = (machine (add m.pc 4) m.registers m.ram, outcome)
+
+-- Goes to the target, and leaves the address of the next instruction in `rd`.
+abbrev pub jump : Machine → (rd target : ℕ) → Machine × Outcome
+jump m rd target =
+    cond (eqb (target % 4) 0)
+      (machine target (written m.registers rd (add m.pc 4)) m.ram, Continue)
+      (fault m (BadJump target))
+
+abbrev pub load : Machine → Width → (is_signed : Bool) (rd address : ℕ) → Machine × Outcome
+load m width is_signed rd address =
+    cond (in_ram m.ram address (size width))
+      (finish m rd (widened (value_at m.ram (address - ram_start) width) width is_signed))
+      (fault m (BadLoad address))
+
+abbrev pub store : Machine → Width → (address value : ℕ) → Machine × Outcome
+store m width address value =
+    cond (in_ram m.ram address (size width))
+      (machine (add m.pc 4) m.registers (with_value m.ram (address - ram_start) width value), Continue)
+      (fault m (BadStore address))
+
+abbrev pub execute : Machine → Instruction → Machine × Outcome
+execute m (LoadUpper rd value) = finish m rd value
+execute m (AddUpperToPc rd value) = finish m rd (add m.pc value)
+execute m (Jump rd offset) = jump m rd (add m.pc offset)
+-- The lowest bit of the sum is cleared.
+execute m (JumpRegister rd rs1 offset) =
+    let sum = add (read m rs1) offset in jump m rd (sum - sum % 2)
+execute m (Branch condition rs1 rs2 offset) =
+    jump m 0 (add m.pc (cond (holds condition (read m rs1) (read m rs2)) offset 4))
+execute m (Load width is_signed rd rs1 offset) =
+    load m width is_signed rd (add (read m rs1) offset)
+execute m (Store width rs1 rs2 offset) = store m width (add (read m rs1) offset) (read m rs2)
+execute m (WithConstant operation rd rs1 value) =
+    finish m rd (compute operation (read m rs1) value)
+execute m (WithRegister operation rd rs1 rs2) =
+    finish m rd (compute operation (read m rs1) (read m rs2))
+-- One processor that runs each instruction to its end, with no caches, has nothing to wait for.
+execute m Fence = skip m Continue
+execute m SystemCall = skip m CalledHost
+execute m Breakpoint = skip m HitBreakpoint
+
+abbrev pub run_word : Machine → (word : ℕ) → Machine × Outcome
+run_word m word =
+    elim (decode word) [ some it ↦ execute m it | none ↦ fault m (BadWord word) ]
+
+abbrev pub step : Machine → Machine × Outcome
+step m =
+    cond (eqb (m.pc % 4) 0 && in_ram m.ram m.pc 4)
+      (run_word m (value_at m.ram (m.pc - ram_start) Word)) (fault m (BadFetch m.pc))

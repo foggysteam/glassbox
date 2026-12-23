@@ -1,0 +1,70 @@
+//! Reads the little of HTTP that the page uses. The text is not trusted, and can't cause a panic.
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Request {
+    Page,
+    /// Run up to the next picture, with these keys down.
+    Frame { keys: u32 },
+    /// Show the picture that comes after `count - 1` others.
+    Go { count: u32 },
+    Restart,
+    Unknown,
+}
+
+/// Whether the text has the empty line that ends a request.
+#[never_panics]
+pub fn is_whole(text: &[u8]) -> bool {
+    let mut rest = text;
+    while let [first, tail @ ..] = rest {
+        if *first == b'\r' && tail.starts_with(b"\n\r\n") {
+            return true;
+        }
+        rest = tail;
+    }
+    false
+}
+
+#[never_panics]
+pub fn parse(text: &[u8]) -> Request {
+    if text.starts_with(b"GET / ") {
+        return Request::Page;
+    }
+    if text.starts_with(b"GET /restart ") {
+        return Request::Restart;
+    }
+    if text.starts_with(b"GET /frame?keys=") {
+        if let Some(rest) = text.get(16..) {
+            if let Some(keys) = number(rest) {
+                return Request::Frame { keys };
+            }
+        }
+    }
+    if text.starts_with(b"GET /go?to=") {
+        if let Some(rest) = text.get(11..) {
+            if let Some(count) = number(rest) {
+                return Request::Go { count };
+            }
+        }
+    }
+    Request::Unknown
+}
+
+/// The number of up to 7 digits that the text starts with. A space has to follow it.
+#[never_panics]
+fn number(text: &[u8]) -> Option<u32> {
+    let mut value: u32 = 0;
+    let mut rest = text;
+    while let [first, tail @ ..] = rest {
+        let byte = *first;
+        if byte == b' ' {
+            return Some(value);
+        }
+        // The limit on `value` keeps the sum from overflowing.
+        if byte < b'0' || byte > b'9' || value >= 1_000_000 {
+            return None;
+        }
+        value = value * 10 + u32::from(byte - b'0');
+        rest = tail;
+    }
+    None
+}

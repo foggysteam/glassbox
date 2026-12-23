@@ -1,0 +1,249 @@
+-- For every word and every state, the emulator does what the rulebook says.
+--
+-- The definitions copy `step` in `src/lib.rt`, one for each opcode that needs it, with what the
+-- library's contracts say of each method. That the code does what these copies say is for its own
+-- proof, which needs the goals that Rattle's compiler prints.
+
+from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleIntegers.Integer use ltb_ℤ
+from Rattle.machine.specs use fits
+from Rattle.machine.specs.Lemmas.Arithmetic use
+    alu, alu_is, multiply_or_divide, multiply_or_divide_is
+
+from Rattle.machine.specs.Lemmas.Memory use even_is, fits_is, misaligned_is, offset, offset_is
+from Rattle.machine.specs.Lemmas.Masks use opcode_is
+from Rattle.rulebook.specs.Rulebook use
+    BadFetch, BadWord, Byte, CalledHost, Continue, Half, HitBreakpoint, Machine, Outcome, Width,
+    Word, add, bits, branch_offset, decode_as, execute, fault, finish, immediate, in_ram, jump,
+    jump_offset, load, machine, ram_start, run_word, signed, skip, step, store, store_offset, upper,
+    value_at
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, []
+from std.Option use none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+Result : Type 0
+Result = Machine × Outcome
+
+-- The word's fields, which `Masks.field` finds in the emulator's shifts and masks
+abbrev rd_of : ℕ → ℕ
+rd_of word = bits word 7 5
+
+abbrev funct3_of : ℕ → ℕ
+funct3_of word = bits word 12 3
+
+abbrev funct7_of : ℕ → ℕ
+funct7_of word = bits word 25 7
+
+-- The emulator reads register 0 like any other, since it always holds zero.
+abbrev pub reads : Machine → (register : ℕ) → ℕ
+reads m register = get_or m.registers register 0
+
+abbrev a_of : Machine → ℕ → ℕ
+a_of m word = reads m (bits word 15 5)
+
+abbrev b_of : Machine → ℕ → ℕ
+b_of m word = reads m (bits word 20 5)
+
+abbrev illegal : Machine → (word : ℕ) → Machine × Outcome
+illegal m word = fault m (BadWord word)
+
+-- ---- What the emulator does for each opcode
+
+abbrev pub register_jump : Machine → (word : ℕ) → Machine × Outcome
+register_jump m word =
+    cond (eqb (funct3_of word) 0)
+      (jump m (rd_of word) (bit_and (add (a_of m word) (immediate word)) 4294967294))
+      (illegal m word)
+
+abbrev pub branch : Machine → (word : ℕ) → Machine × Outcome
+branch m word =
+    let a = a_of m word in
+    let b = b_of m word in
+    let go = λ (taken : Bool). jump m 0 (cond taken (add m.pc (branch_offset word)) (add m.pc 4)) in
+    cond (eqb (funct3_of word) 0) (go (eqb a b))
+      (cond (eqb (funct3_of word) 1) (go (not (eqb a b)))
+        (cond (eqb (funct3_of word) 4) (go (ltb_ℤ (signed a) (signed b)))
+          (cond (eqb (funct3_of word) 5) (go (not (ltb_ℤ (signed a) (signed b))))
+            (cond (eqb (funct3_of word) 6) (go (ltb a b))
+              (cond (eqb (funct3_of word) 7) (go (leb b a)) (illegal m word))))))
+
+abbrev pub loading : Machine → (word : ℕ) → Machine × Outcome
+loading m word =
+    let from = λ (width : Width) (is_signed : Bool).
+        load m width is_signed (rd_of word) (add (a_of m word) (immediate word)) in
+    cond (eqb (funct3_of word) 0) (from Byte true)
+      (cond (eqb (funct3_of word) 1) (from Half true)
+        (cond (eqb (funct3_of word) 2) (from Word true)
+          (cond (eqb (funct3_of word) 4) (from Byte false)
+            (cond (eqb (funct3_of word) 5) (from Half false) (illegal m word)))))
+
+abbrev pub storing : Machine → (word : ℕ) → Machine × Outcome
+storing m word =
+    let to = λ (width : Width). store m width (add (a_of m word) (store_offset word)) (b_of m word) in
+    cond (eqb (funct3_of word) 0) (to Byte)
+      (cond (eqb (funct3_of word) 1) (to Half)
+        (cond (eqb (funct3_of word) 2) (to Word) (illegal m word)))
+
+abbrev pub with_constant : Machine → (word : ℕ) → Machine × Outcome
+with_constant m word =
+    let funct3 = funct3_of word in
+    let funct7 = funct7_of word in
+    cond
+      ((eqb funct3 1 && not (eqb funct7 0))
+        || (eqb funct3 5 && (not (eqb funct7 0) && not (eqb funct7 32))))
+      (illegal m word)
+      (finish m (rd_of word)
+        (alu funct3 (eqb funct3 5 && eqb funct7 32) (a_of m word) (immediate word)))
+
+abbrev pub with_register : Machine → (word : ℕ) → Machine × Outcome
+with_register m word =
+    let funct3 = funct3_of word in
+    let funct7 = funct7_of word in
+    let a = a_of m word in
+    let b = b_of m word in
+    cond (eqb funct7 0) (finish m (rd_of word) (alu funct3 false a b))
+      (cond (eqb funct7 32)
+        (cond (not (eqb funct3 0) && not (eqb funct3 5)) (illegal m word)
+          (finish m (rd_of word) (alu funct3 true a b)))
+        (cond (eqb funct7 1) (finish m (rd_of word) (multiply_or_divide funct3 a b))
+          (illegal m word)))
+
+abbrev pub fence : Machine → (word : ℕ) → Machine × Outcome
+fence m word = cond (ltb 1 (funct3_of word)) (illegal m word) (skip m Continue)
+
+abbrev pub system : Machine → (word : ℕ) → Machine × Outcome
+system m word =
+    cond (eqb word 115) (skip m CalledHost)
+      (cond (eqb word 1048691) (skip m HitBreakpoint) (illegal m word))
+
+abbrev pub emulated_as : (opcode : ℕ) → Machine → (word : ℕ) → Machine × Outcome
+emulated_as opcode m word =
+    cond (eqb opcode 55) (finish m (rd_of word) (upper word))
+      (cond (eqb opcode 23) (finish m (rd_of word) (add m.pc (upper word)))
+        (cond (eqb opcode 111) (jump m (rd_of word) (add m.pc (jump_offset word)))
+          (cond (eqb opcode 103) (register_jump m word)
+            (cond (eqb opcode 99) (branch m word)
+              (cond (eqb opcode 3) (loading m word)
+                (cond (eqb opcode 35) (storing m word)
+                  (cond (eqb opcode 19) (with_constant m word)
+                    (cond (eqb opcode 51) (with_register m word)
+                      (cond (eqb opcode 15) (fence m word)
+                        (cond (eqb opcode 115) (system m word) (illegal m word)))))))))))
+
+-- ---- What the rulebook does for each opcode
+
+abbrev defined_as : (opcode : ℕ) → Machine → (word : ℕ) → Machine × Outcome
+defined_as opcode m word =
+    elim (decode_as opcode word) [ some it ↦ execute m it | none ↦ illegal m word ]
+
+-- ---- They are the same
+
+mod _ (m : Machine) (zero_register : get_or m.registers 0 0 ≡ 0) (word : ℕ) where
+  funct3-small : funct3_of word < 8
+  funct3-small = omega
+
+  register_jump_is : register_jump m word ≡ defined_as 103 m word
+  register_jump_is = grind_qf (zero_register, even_is (add (a_of m word) (immediate word)) omega)
+
+  branch_is : branch m word ≡ defined_as 99 m word
+  branch_is = grind_qf (zero_register, funct3-small)
+
+  loading_is : loading m word ≡ defined_as 3 m word
+  loading_is = grind_qf (zero_register, funct3-small)
+
+  storing_is : storing m word ≡ defined_as 35 m word
+  storing_is = grind_qf (zero_register, funct3-small)
+
+  -- A shift's amount is the lowest 5 bits of its constant.
+  amount-same : immediate word % 32 ≡ bits word 20 5
+  amount-same = grind_qf
+
+  with_constant_is : with_constant m word ≡ defined_as 19 m word
+  with_constant_is =
+      grind_qf (zero_register, funct3-small, amount-same,
+          alu_is (funct3_of word) false (a_of m word) (immediate word) funct3-small,
+          alu_is (funct3_of word) true (a_of m word) (immediate word) funct3-small)
+
+  with_register_is : with_register m word ≡ defined_as 51 m word
+  with_register_is =
+      grind_qf (zero_register, funct3-small,
+          alu_is (funct3_of word) false (a_of m word) (b_of m word) funct3-small,
+          alu_is (funct3_of word) true (a_of m word) (b_of m word) funct3-small,
+          multiply_or_divide_is (funct3_of word) (a_of m word) (b_of m word) funct3-small)
+
+  fence_is : fence m word ≡ defined_as 15 m word
+  fence_is = grind_qf
+
+  system_is : system m word ≡ defined_as 115 m word
+  system_is = grind_qf
+
+  pub same_as : (opcode : ℕ) → emulated_as opcode m word ≡ defined_as opcode m word
+  same_as opcode = grind_qf (register_jump_is, branch_is, loading_is, storing_is,
+      with_constant_is, with_register_is, fence_is, system_is)
+
+-- Every word, whether or not it is an instruction
+pub every_word : (m : Machine) (word : ℕ) → get_or m.registers 0 0 ≡ 0
+    → emulated_as (bits word 0 7) m word ≡ run_word m word
+every_word m word zero_register = same_as m zero_register word (bits word 0 7)
+
+-- ---- A whole step, with its fetch
+
+abbrev pub emulated : Machine → Machine × Outcome
+emulated m =
+    let at = offset m.pc in
+    cond (not (eqb (bit_and m.pc 3) 0) || not (fits at 4 (length m.ram)))
+      (fault m (BadFetch m.pc))
+      (let word = value_at m.ram at Word in emulated_as (bit_and word 127) m word)
+
+pub every_step : (m : Machine) → m.pc < 2 ^ 32 → length m.ram ≤ 2 ^ 31
+    → get_or m.registers 0 0 ≡ 0 → emulated m ≡ step m
+every_step m small addressable zero_register =
+    by_case (eqb (m.pc % 4) 0) (in_ram m.ram m.pc 4) refl
+      (misaligned_is m.pc) (fits_is m.ram m.pc 4 small omega addressable)
+  where
+    -- The word that is fetched, once the address is known to be in RAM
+    fetched : in_ram m.ram m.pc 4 ≡ true
+        → (let word = value_at m.ram (offset m.pc) Word in emulated_as (bit_and word 127) m word)
+          ≡ run_word m (value_at m.ram (m.pc - ram_start) Word)
+    fetched inside =
+        let same : offset m.pc ≡ m.pc - ram_start = offset_is m.pc small (grind_qf (inside)) in
+        let word = value_at m.ram (m.pc - ram_start) Word in
+        ap (λ at. let it = value_at m.ram at Word in emulated_as (bit_and it 127) m it) same
+          ∙ ap (λ opcode. emulated_as opcode m word) (opcode_is word)
+          ∙ every_word m word zero_register
+
+    by_case : (aligned inside : Bool) → in_ram m.ram m.pc 4 ≡ inside
+        → bit_and m.pc 3 ≡ m.pc % 4 → fits (offset m.pc) 4 (length m.ram) ≡ in_ram m.ram m.pc 4
+        → emulated m ≡ step m
+    by_case aligned inside is low room = grind_qf (is, low, room, fetched)
+
+-- ---- The code of an instruction that leaves RAM alone isn't given it. It does the same with any RAM.
+
+abbrev pub with_ram : (ram : List ℕ) → Machine × Outcome → Machine × Outcome
+with_ram ram after = (machine after.0.pc after.0.registers ram, after.1)
+
+pub jump_apart : (pc : ℕ) (registers ram : List ℕ) (rd target : ℕ)
+    → jump (machine pc registers ram) rd target ≡ with_ram ram (jump (machine pc registers []) rd target)
+jump_apart pc registers ram rd target = grind_qf
+
+pub register_jump_apart : (pc : ℕ) (registers ram : List ℕ) (word : ℕ)
+    → register_jump (machine pc registers ram) word
+      ≡ with_ram ram (register_jump (machine pc registers []) word)
+register_jump_apart pc registers ram word = grind_qf
+
+pub branch_apart : (pc : ℕ) (registers ram : List ℕ) (word : ℕ)
+    → branch (machine pc registers ram) word ≡ with_ram ram (branch (machine pc registers []) word)
+branch_apart pc registers ram word = grind_qf
+
+pub with_constant_apart : (pc : ℕ) (registers ram : List ℕ) (word : ℕ)
+    → with_constant (machine pc registers ram) word
+      ≡ with_ram ram (with_constant (machine pc registers []) word)
+with_constant_apart pc registers ram word = grind_qf
+
+pub with_register_apart : (pc : ℕ) (registers ram : List ℕ) (word : ℕ)
+    → with_register (machine pc registers ram) word
+      ≡ with_ram ram (with_register (machine pc registers []) word)
+with_register_apart pc registers ram word = grind_qf
